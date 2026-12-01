@@ -63,13 +63,14 @@ flowchart TB
     P7["7. TelemetryConsoleProc (15 Hz, CPU-Only)<br/>Live UBNT / UBNC / UBND / UBWM Diagnostic Server"]
 
     subgraph GPU["Strict Barrier 1 Boundary (ONLY Process #2 Imports PyTorch / CUDA)"]
-        P2["2. GPUInferenceProcess / PopGPUServer<br/>11 Neural Models + Batched RPC + NaN/Q-Spike Rollback + Sleep S-1..S-4"]
+        P2["2. GPUInferenceProcess / PopGPUServer<br/>12 Neural Models + Batched RPC + NaN/Q-Spike Rollback + Sleep S-1..S-4"]
     end
 
     U3D <-->|"60 Hz Lockstep / Async"| P1
     P1 <-->|"SeqLock Bus"| P3
     P3 <-->|"Auth 8x6 Poses & 24D Compass"| P4
     P3 <-->|"Spatial & Vigilance Loop"| P5
+    P4 & P5 -->|"Motor Intent Bus (ch0/ch1)"| P1
     P4 <-->|"RPC Queue"| P2
     P5 <-->|"RPC Queue"| P2
     P5 -->|"Read-Only Workspace State"| P6
