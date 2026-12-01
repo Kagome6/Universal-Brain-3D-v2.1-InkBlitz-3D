@@ -256,6 +256,8 @@ Autonomous_PBT_Evolution_Loop/
 - **Default Motor Isolation of Inner Speech (`Plan-A`)**: Endogenous inner speech is intentionally disconnected from motor action logits by default to prevent self-referential action freezing; causal verbal goal steering remains an opt-in research mode.
 
 ### Future Roadmap (2027+ — Selective WBRA & Biophysical Refinement)
+- **Interoception, Homeostasis, and Affect (Insular Cortex / Hypothalamus Analog)**: A layer that generates intrinsic urgency and affective value—such as the strain of energy depletion, the security of safe cover, and curiosity toward the unknown—rather than relying solely on extrinsic game scores.
+- **Long-Term Episodic Memory and a Temporally Extended Self**: Moving beyond single-match spatial maps and weight-compressed replay toward autobiographical memory capable of retrieving specific past experiences to inform present decisions, coupled with inner speech feeding back into long-horizon goals.
 - **Selective WBRA Circuit-Motif Integration**: Stepwise adoption of Whole Brain Reference Architecture (WBRA; Yamakawa, 2021) motifs—such as explicit hippocampal `CA3-CA1` episodic indexing, thalamic `Pulvinar/TRN` precision routing, and multi-neuromodulator gain—via non-breaking shadow evaluation followed by zero-initialized gated integration.
 - **Controlled `Plan-B` Prefrontal Modulation**: Safe indirect modulation of high-level goal priors via grounded inner speech under survival-shield constraints.
 - **Progressive Spiking / Local-Plasticity Exploration**: Investigating continuous-time circuit motifs and three-factor local plasticity where computationally justified.
