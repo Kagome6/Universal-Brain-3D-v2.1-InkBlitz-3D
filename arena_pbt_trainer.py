@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-arena_pbt_trainer.py — 1-GPU Parallel Multi-Arena PBT & Competitive Self-Play League Trainer (v2.3.0)
+arena_pbt_trainer.py — 1-GPU Parallel Multi-Arena PBT & Competitive Self-Play League Trainer (v2.3.3)
 =====================================================================================================
 Encapsulates simultaneous multi-environment execution (`builtin_3d` parallel worker processes OR
 `unity_tcp` multi-port simultaneous arenas inside a single Unity instance) + Population-Based
@@ -470,8 +470,29 @@ class HeadToHeadTactical3DArena:
         self.reset_episode()
 
     def _apply_stage_geometry(self, stage_id: int) -> None:
-        self.stage_id = 2 if int(stage_id) == 2 else 1
-        if self.stage_id == 2:
+        sid = int(stage_id)
+        self.stage_id = sid if sid in (1, 2, 3) else 1
+        if self.stage_id == 3:
+            # Stage 3: Elongated Central Arena (18.8x22.4m) + Curved Goal Pockets + Grounded Outer Slopes (36m x 54m, 180-deg Symmetric)
+            sx = float(self.span[0]) / 36.0
+            sz = float(self.span[2]) / 54.0
+            self.south_pedestal = np.array([-5.0 * sx, 0.83, -19.6 * sz], dtype=np.float32)
+            self.north_pedestal = np.array([ 5.0 * sx, 0.83,  19.6 * sz], dtype=np.float32)
+            self.cover_blocks = [
+                # Hook-pocket notch walls & oval pocket islands (180-deg symmetric)
+                {"id": 101, "pos": np.array([ 2.6 * sx, 1.45,  13.6 * sz], dtype=np.float32), "radius": 2.15 * min(sx, sz)},
+                {"id": 102, "pos": np.array([-2.6 * sx, 1.45, -13.6 * sz], dtype=np.float32), "radius": 2.15 * min(sx, sz)},
+                {"id": 103, "pos": np.array([-0.8 * sx, 1.15,  19.1 * sz], dtype=np.float32), "radius": 1.65 * min(sx, sz)},
+                {"id": 104, "pos": np.array([ 0.8 * sx, 1.15, -19.1 * sz], dtype=np.float32), "radius": 1.65 * min(sx, sz)},
+                # Central arena cover blocks
+                {"id": 105, "pos": np.array([ 3.9 * sx, 0.85, -0.8 * sz], dtype=np.float32), "radius": 1.25},
+                {"id": 106, "pos": np.array([-3.9 * sx, 0.85,  0.8 * sz], dtype=np.float32), "radius": 1.25},
+                {"id": 107, "pos": np.array([-3.6 * sx, 0.85, -5.2 * sz], dtype=np.float32), "radius": 1.25},
+                {"id": 108, "pos": np.array([ 3.6 * sx, 0.85,  5.2 * sz], dtype=np.float32), "radius": 1.25},
+                {"id": 109, "pos": np.array([-1.2 * sx, 0.85, -8.8 * sz], dtype=np.float32), "radius": 1.25},
+                {"id": 110, "pos": np.array([ 1.2 * sx, 0.85,  8.8 * sz], dtype=np.float32), "radius": 1.25},
+            ]
+        elif self.stage_id == 2:
             # Stage 2: Occluded Twin-Flank — 180-deg involution-symmetric central S-baffle chicane + twin flank gates
             self.south_pedestal = np.array([6.8, 1.28, float(self.wmin[2] + 3.2)], dtype=np.float32)
             self.north_pedestal = np.array([-6.8, 1.28, float(self.wmax[2] - 3.2)], dtype=np.float32)
@@ -545,11 +566,18 @@ class HeadToHeadTactical3DArena:
         self.objective_progress_a = 0.50
 
         # Exact 180-deg involution-symmetric spawn offset: (+x_a, z_south) <-> (-x_a, -z_south)
-        x0 = float(self.rng.uniform(-1.5, 1.5)) if self.stage_id == 2 else float(self.rng.uniform(-2.0, 2.0))
-        base_x_a = (-7.0 + x0) if self.stage_id == 2 else x0
-        z_margin = 2.8 if self.stage_id == 2 else 3.5
+        if self.stage_id == 3:
+            sx = float(self.span[0]) / 36.0
+            sz = float(self.span[2]) / 54.0
+            base_x_a = (7.2 + float(self.rng.uniform(-0.8, 0.8))) * sx
+            z_south = -8.8 * sz
+        else:
+            x0 = float(self.rng.uniform(-1.5, 1.5)) if self.stage_id == 2 else float(self.rng.uniform(-2.0, 2.0))
+            base_x_a = (-7.0 + x0) if self.stage_id == 2 else x0
+            z_margin = 2.8 if self.stage_id == 2 else 3.5
+            z_south = float(self.wmin[2] + z_margin)
         for t_sign in (+1, -1):
-            z_sp = float(self.wmin[2] + z_margin) if t_sign > 0 else float(self.wmax[2] - z_margin)
+            z_sp = z_south if t_sign > 0 else -z_south
             x_sp = base_x_a if t_sign > 0 else -base_x_a
             yaw0 = 0.0 if t_sign > 0 else math.pi
             self.agents[t_sign] = {
@@ -768,10 +796,16 @@ class HeadToHeadTactical3DArena:
                 self.carrier_team = 0
                 self.dropped_idle_ticks = 0
                 self.objective_pos = np.array([float(opp_ag["pos"][0]), 1.1, float(opp_ag["pos"][2])], dtype=np.float32)
-            z_margin_r = 2.8 if self.stage_id == 2 else 3.2
-            z_sp = float(self.wmin[2] + z_margin_r) if opp_sign > 0 else float(self.wmax[2] - z_margin_r)
-            rx_raw = float(self.rng.uniform(-1.5, 1.5)) if self.stage_id == 2 else float(self.rng.uniform(-2.0, 2.0))
-            rx_a = (-7.0 + rx_raw) if self.stage_id == 2 else rx_raw
+            if self.stage_id == 3:
+                sx = float(self.span[0]) / 36.0
+                sz = float(self.span[2]) / 54.0
+                rx_a = (7.2 + float(self.rng.uniform(-0.8, 0.8))) * sx
+                z_sp = -8.8 * sz if opp_sign > 0 else 8.8 * sz
+            else:
+                z_margin_r = 2.8 if self.stage_id == 2 else 3.2
+                z_sp = float(self.wmin[2] + z_margin_r) if opp_sign > 0 else float(self.wmax[2] - z_margin_r)
+                rx_raw = float(self.rng.uniform(-1.5, 1.5)) if self.stage_id == 2 else float(self.rng.uniform(-2.0, 2.0))
+                rx_a = (-7.0 + rx_raw) if self.stage_id == 2 else rx_raw
             opp_ag["pos"] = np.array([rx_a if opp_sign > 0 else -rx_a, 1.5, z_sp], dtype=np.float32)
             opp_ag["vel"].fill(0.0)
             opp_ag["hp"] = 1.0
@@ -783,7 +817,7 @@ class HeadToHeadTactical3DArena:
             self._paint_disc(float(opp_ag["pos"][0]), z_sp, 2.0, opp_sign)
         self.projectiles = alive_p[-24:]
 
-        max_ep_ticks = 780 if self.stage_id == 2 else 540
+        max_ep_ticks = 780 if self.stage_id in (2, 3) else 540
         if self.ticks_in_ep >= max_ep_ticks and not ep_done:
             ep_done = True
             if abs(self.objective_progress_a - 0.50) > 0.04:
@@ -1133,6 +1167,10 @@ def run_population_gpu_server_process(
 # ==============================================================================
 # 5. Local Zero-GPU Embodied Brain Controller for Arena Workers
 # ==============================================================================
+# Per-resp_q out-of-order RPC reply stash preventing shared-queue packet loss in Async Spectate
+_SHARED_RESP_Q_STASH: Dict[int, Dict[int, Any]] = {}
+
+
 class LocalCpuBrainAgentDriver:
     """
     Lightweight Zero-GPU (`Barrier 1` safe) per-agent embodied controller running Spatial Cognition v2,
@@ -1211,6 +1249,22 @@ class LocalCpuBrainAgentDriver:
         self.latest_ally_comm_kl_bits: float = 0.0
         self.latest_ego_ref_targets: Tuple[int, int, int] = (0, 0, 0)
         self.latest_radio_wire_str: str = ""
+        self._last_alive_pos_xz: Optional[np.ndarray] = None
+
+    @staticmethod
+    def _resp_stash_for(resp_q: Any) -> Dict[int, Any]:
+        st = _SHARED_RESP_Q_STASH.get(id(resp_q))
+        if st is None:
+            st = {}
+            _SHARED_RESP_Q_STASH[id(resp_q)] = st
+        return st
+
+    @staticmethod
+    def _stash_put(resp_q: Any, got_id: int, res: Any) -> None:
+        st = LocalCpuBrainAgentDriver._resp_stash_for(resp_q)
+        st[int(got_id)] = res
+        while len(st) > 64:
+            st.pop(next(iter(st)))
 
     def _enqueue_rpc(self, op: str, payload: Dict[str, Any]) -> int:
         self._rpc_seq += 1
@@ -1224,17 +1278,22 @@ class LocalCpuBrainAgentDriver:
         if self.stop_ev is not None and self.stop_ev.is_set():
             return None
         rid = self._enqueue_rpc(op, payload)
+        stash = self._resp_stash_for(self.resp_q)
         deadline = time.perf_counter() + timeout
         while time.perf_counter() < deadline:
+            if rid in stash:
+                return stash.pop(rid)
             if self.stop_ev is not None and self.stop_ev.is_set():
                 return None
             try:
                 got_id, res = self.resp_q.get(timeout=min(0.05, max(0.005, deadline - time.perf_counter())))
                 if got_id == rid:
                     return res
+                # Never drop another agent's inflight response on a shared resp_q!
+                self._stash_put(self.resp_q, int(got_id), res)
             except queue.Empty:
                 continue
-        return None
+        return stash.pop(rid, None)
 
     def rebind_brain(self, brain_id: int, policy_mode: str, trainable: bool) -> None:
         new_bid = int(brain_id)
@@ -1272,6 +1331,7 @@ class LocalCpuBrainAgentDriver:
             self.last_world_surprise = 0.0
             self.last_ignition = 0.0
             self.last_self_surprise = 0.0
+            self._last_alive_pos_xz = None
             self.mod_hist.clear()
         if obs.get("respawn_flag", False):
             self.respawn_seq += 1
@@ -1305,6 +1365,11 @@ class LocalCpuBrainAgentDriver:
             obs["proprio"], sp_out["believed_self_pos"], self.cfg.world_min, self.cfg.world_max, self.cfg
         )
         respawn_ev = bool(sp_out["respawn_event_flag"])
+        if respawn_ev and self._last_alive_pos_xz is not None:
+            self.hippo.field_map.register_strategic_hazard_scar(
+                float(self._last_alive_pos_xz[0]), float(self._last_alive_pos_xz[1])
+            )
+        self._last_alive_pos_xz = np.asarray(sp_out["believed_self_pos"][[0, 2]], dtype=np.float32).copy()
 
         rid_gwt: Optional[int] = None
         want_cog = want_cog_pre or respawn_ev
@@ -1359,6 +1424,7 @@ class LocalCpuBrainAgentDriver:
         return {
             "obs": obs,
             "dt": dt,
+            "cog_stride": eff_stride,
             "vent_p": vent_p,
             "sp_out": sp_out,
             "opp_prob": opp_prob,
@@ -1524,6 +1590,7 @@ class LocalCpuBrainAgentDriver:
                 )
 
             self.homeostasis.set_frac_alpha(float(getattr(self.cfg, "frac_memory_alpha", 0.52)))
+            eff_cog_dt = dt * float(max(1, int(step_ctx.get("cog_stride", 4))))
             r_int = self.homeostasis.update_and_compute_intrinsic(
                 episode_id=int(obs["episode_id"]),
                 pos_xz=sp_out["believed_self_pos"][[0, 2]],
@@ -1533,6 +1600,7 @@ class LocalCpuBrainAgentDriver:
                 world_surprise=float(gwt_out["world_surprise"]),
                 self_surprise=self.last_self_surprise,
                 respawn_flag=respawn_ev,
+                dt=eff_cog_dt,
             )
 
             prev_cand_idx = self.cached_chosen_idx
@@ -1765,30 +1833,42 @@ class LocalCpuBrainAgentDriver:
         use_async = not self.trainable
         ctx_step = self.begin_step_observation(obs, dt, cog_stride=cog_stride, async_gwt=use_async)
         rid = ctx_step["rid_gwt"]
+        stash = self._resp_stash_for(self.resp_q)
         gwt_out = None
         if use_async and self._inflight_rid is not None and rid is None:
-            while True:
-                try:
-                    got_id, res = self.resp_q.get_nowait()
-                    if got_id == self._inflight_rid:
-                        self._inflight_rid = None
-                        if self._inflight_ep == int(obs["episode_id"]):
-                            gwt_out = res
+            if self._inflight_rid in stash:
+                res = stash.pop(self._inflight_rid)
+                self._inflight_rid = None
+                if self._inflight_ep == int(obs["episode_id"]):
+                    gwt_out = res
+            else:
+                while True:
+                    try:
+                        got_id, res = self.resp_q.get_nowait()
+                        if got_id == self._inflight_rid:
+                            self._inflight_rid = None
+                            if self._inflight_ep == int(obs["episode_id"]):
+                                gwt_out = res
+                            break
+                        self._stash_put(self.resp_q, int(got_id), res)
+                    except queue.Empty:
                         break
-                except queue.Empty:
-                    break
         elif rid is not None:
-            deadline = time.perf_counter() + 3.0
-            while time.perf_counter() < deadline:
-                if self.stop_ev is not None and self.stop_ev.is_set():
-                    break
-                try:
-                    got_id, res = self.resp_q.get(timeout=min(0.05, max(0.005, deadline - time.perf_counter())))
-                    if got_id == rid:
-                        gwt_out = res
+            if rid in stash:
+                gwt_out = stash.pop(rid)
+            else:
+                deadline = time.perf_counter() + 3.0
+                while time.perf_counter() < deadline:
+                    if self.stop_ev is not None and self.stop_ev.is_set():
                         break
-                except queue.Empty:
-                    continue
+                    try:
+                        got_id, res = self.resp_q.get(timeout=min(0.05, max(0.005, deadline - time.perf_counter())))
+                        if got_id == rid:
+                            gwt_out = res
+                            break
+                        self._stash_put(self.resp_q, int(got_id), res)
+                    except queue.Empty:
+                        continue
         return self.finish_step_observation(ctx_step, gwt_out)
 
 
@@ -1813,6 +1893,26 @@ def step_observation_pair(
     rid_b = ctx_b["rid_gwt"]
     out_a: Optional[Dict[str, Any]] = None
     out_b: Optional[Dict[str, Any]] = None
+    stash = LocalCpuBrainAgentDriver._resp_stash_for(drv_a.resp_q)
+
+    # 0. Reclaim any stashed replies first (prevents shared-queue reply loss!)
+    if rid_a is not None and rid_a in stash:
+        out_a = stash.pop(rid_a)
+        rid_a = None
+    if rid_b is not None and rid_b in stash:
+        out_b = stash.pop(rid_b)
+        rid_b = None
+    if async_spectate:
+        if drv_a._inflight_rid is not None and drv_a._inflight_rid in stash:
+            res = stash.pop(drv_a._inflight_rid)
+            drv_a._inflight_rid = None
+            if drv_a._inflight_ep == int(obs_a["episode_id"]):
+                out_a = res
+        if drv_b._inflight_rid is not None and drv_b._inflight_rid in stash:
+            res = stash.pop(drv_b._inflight_rid)
+            drv_b._inflight_rid = None
+            if drv_b._inflight_ep == int(obs_b["episode_id"]):
+                out_b = res
 
     # 1. Drain any already-completed async GWT packets sitting in resp_q (zero blocking!)
     if async_spectate:
@@ -1835,6 +1935,8 @@ def step_observation_pair(
                 drv_b._inflight_rid = None
                 if drv_b._inflight_ep == int(obs_b["episode_id"]):
                     out_b = res
+            else:
+                LocalCpuBrainAgentDriver._stash_put(drv_a.resp_q, int(got_id), res)
 
     # 2. Synchronous wait when required (all Training ticks + tick 0 bootstrap of Spectate)
     needed: Dict[int, Optional[Dict[str, Any]]] = {}
@@ -1862,6 +1964,8 @@ def step_observation_pair(
                     drv_b._inflight_rid = None
                     if drv_b._inflight_ep == int(obs_b["episode_id"]):
                         out_b = res
+                else:
+                    LocalCpuBrainAgentDriver._stash_put(drv_a.resp_q, int(got_id), res)
             except queue.Empty:
                 continue
         if rid_a is not None:
@@ -1895,6 +1999,18 @@ def step_observation_quad(
     rids = [c["rid_gwt"] for c in ctxs]
     outs: List[Optional[Dict[str, Any]]] = [None] * n_d
     shared_resp_q = drivers[0].resp_q
+    stash = LocalCpuBrainAgentDriver._resp_stash_for(shared_resp_q)
+
+    # 0. Reclaim any stashed replies first (immune to shared-queue reply loss from _rpc calls!)
+    for idx_d, d in enumerate(drivers):
+        if rids[idx_d] is not None and rids[idx_d] in stash:
+            outs[idx_d] = stash.pop(rids[idx_d])
+            rids[idx_d] = None
+        elif async_spectate and d._inflight_rid is not None and d._inflight_rid in stash:
+            res = stash.pop(d._inflight_rid)
+            d._inflight_rid = None
+            if d._inflight_ep == int(obs_list[idx_d]["episode_id"]):
+                outs[idx_d] = res
 
     if async_spectate:
         while True:
@@ -1902,16 +2018,21 @@ def step_observation_quad(
                 got_id, res = shared_resp_q.get_nowait()
             except queue.Empty:
                 break
+            matched = False
             for idx_d, d in enumerate(drivers):
                 if rids[idx_d] is not None and got_id == rids[idx_d]:
                     outs[idx_d] = res
                     rids[idx_d] = None
+                    matched = True
                     break
                 if d._inflight_rid is not None and got_id == d._inflight_rid:
                     d._inflight_rid = None
                     if d._inflight_ep == int(obs_list[idx_d]["episode_id"]):
                         outs[idx_d] = res
+                    matched = True
                     break
+            if not matched:
+                LocalCpuBrainAgentDriver._stash_put(shared_resp_q, int(got_id), res)
 
     needed: Dict[int, int] = {int(r): i for i, r in enumerate(rids) if r is not None}
     if needed:
@@ -1926,12 +2047,16 @@ def step_observation_quad(
                     outs[needed[got_id]] = res
                     remaining.remove(got_id)
                 else:
+                    matched = False
                     for idx_d, d in enumerate(drivers):
                         if d._inflight_rid is not None and got_id == d._inflight_rid:
                             d._inflight_rid = None
                             if d._inflight_ep == int(obs_list[idx_d]["episode_id"]):
                                 outs[idx_d] = res
+                            matched = True
                             break
+                    if not matched:
+                        LocalCpuBrainAgentDriver._stash_put(shared_resp_q, int(got_id), res)
             except queue.Empty:
                 continue
 
@@ -2164,7 +2289,7 @@ def run_arena_slot_worker_process(
                     if matchmaking == "self_play" and h2h_arena is not None:
                         if multi_stage_eval and not is_spectate:
                             # Stratified Stage 1 (Open) <-> Stage 2 (Central Baffle Wall) evaluation
-                            ep_stage = ((base_stage_id - 1 + max(0, gen_idx - 1) + ep_i) % 2) + 1
+                            ep_stage = ((base_stage_id - 1 + max(0, gen_idx - 1) + ep_i) % 3) + 1
                             h2h_arena.cfg.default_stage_id = ep_stage
                         stages_played.append(int(getattr(h2h_arena.cfg, "default_stage_id", base_stage_id)))
                         h2h_arena.reset_episode()
@@ -2313,8 +2438,10 @@ def run_arena_slot_worker_process(
                     try:
                         conn_a.sendall(pack_ubmc_motor_command(
                             cmd_seq=cmd_seq, episode_id=fr_a["episode_id"], action_epoch=fr_a["action_epoch"],
-                            motor_verb=vb_a, commit_gate_open=gate_a, veto_active=False, hold_reason_id=HOLD_GO_CLEAR,
+                            motor_verb=vb_a, commit_gate_open=gate_a,
+                            veto_active=learner_driver.latest_veto, hold_reason_id=learner_driver.latest_hold_reason,
                             target_pose=tp_a, gaze_ypd=gz_a, telemetry6=np.zeros(6, dtype=np.float32),
+                            inner_speech_tag=learner_driver.latest_radio_wire_str,
                             time_scale=cfg.time_scale,
                         ))
                     except OSError:
@@ -2350,8 +2477,10 @@ def run_arena_slot_worker_process(
                     try:
                         conn_b.sendall(pack_ubmc_motor_command(
                             cmd_seq=cmd_seq, episode_id=fr_b["episode_id"], action_epoch=fr_b["action_epoch"],
-                            motor_verb=vb_b, commit_gate_open=gate_b, veto_active=False, hold_reason_id=HOLD_GO_CLEAR,
+                            motor_verb=vb_b, commit_gate_open=gate_b,
+                            veto_active=opp_driver.latest_veto, hold_reason_id=opp_driver.latest_hold_reason,
                             target_pose=tp_bw, gaze_ypd=gz_bw, telemetry6=np.zeros(6, dtype=np.float32),
+                            inner_speech_tag=opp_driver.latest_radio_wire_str,
                             time_scale=cfg.time_scale,
                         ))
                     except OSError:
@@ -2504,7 +2633,8 @@ def run_arena_slot_worker_process(
                                     try:
                                         conn_b.sendall(pack_ubmc_motor_command(
                                             cmd_seq=cmd_seq, episode_id=fr_b["episode_id"], action_epoch=fr_b["action_epoch"],
-                                            motor_verb=vb_b, commit_gate_open=gate_b, veto_active=False, hold_reason_id=HOLD_GO_CLEAR,
+                                            motor_verb=vb_b, commit_gate_open=gate_b,
+                                            veto_active=opp_driver.latest_veto, hold_reason_id=opp_driver.latest_hold_reason,
                                             target_pose=tp_bw, gaze_ypd=gz_bw, telemetry6=np.zeros(6, dtype=np.float32),
                                             inner_speech_tag=opp_driver.latest_radio_wire_str,
                                             time_scale=cfg.time_scale,
@@ -2530,8 +2660,10 @@ def run_arena_slot_worker_process(
                                 try:
                                     conn_a.sendall(pack_ubmc_motor_command(
                                         cmd_seq=cmd_seq, episode_id=fr_a["episode_id"], action_epoch=fr_a["action_epoch"],
-                                        motor_verb=vb_a, commit_gate_open=gate_a, veto_active=False, hold_reason_id=HOLD_GO_CLEAR,
+                                        motor_verb=vb_a, commit_gate_open=gate_a,
+                                        veto_active=learner_driver.latest_veto, hold_reason_id=learner_driver.latest_hold_reason,
                                         target_pose=tp_a, gaze_ypd=gz_a, telemetry6=np.zeros(6, dtype=np.float32),
+                                        inner_speech_tag=learner_driver.latest_radio_wire_str,
                                         time_scale=cfg.time_scale,
                                     ))
                                 except OSError:
@@ -2550,8 +2682,10 @@ def run_arena_slot_worker_process(
                                 try:
                                     conn_b.sendall(pack_ubmc_motor_command(
                                         cmd_seq=cmd_seq, episode_id=fr_b["episode_id"], action_epoch=fr_b["action_epoch"],
-                                        motor_verb=vb_b, commit_gate_open=gate_b, veto_active=False, hold_reason_id=HOLD_GO_CLEAR,
+                                        motor_verb=vb_b, commit_gate_open=gate_b,
+                                        veto_active=opp_driver.latest_veto, hold_reason_id=opp_driver.latest_hold_reason,
                                         target_pose=tp_bw, gaze_ypd=gz_bw, telemetry6=np.zeros(6, dtype=np.float32),
+                                        inner_speech_tag=opp_driver.latest_radio_wire_str,
                                         time_scale=cfg.time_scale,
                                     ))
                                 except OSError:
@@ -2929,7 +3063,11 @@ def run_arena_pbt_coordinator(
                     loser_st = _gpu_ctrl("get_slot_state", {"slot_id": loser_slot})
                     r_loser = gen_results.get(loser_slot, {"mean_score": 0.0})
                     l_competitive = (float(win_scores_gen[loser_slot]) >= 0.25) or (float(r_loser.get("mean_score", 0.0)) > -2.0)
-                    loser_alpha = 0.22 if l_competitive else 0.12
+                    # Skip Gen-1 Model Soup when starting from independent random seeds (prevents cross-basin interpolation barrier!)
+                    if g == 1 and not resumed_from:
+                        loser_alpha = 0.0
+                    else:
+                        loser_alpha = 0.22 if l_competitive else 0.12
                     merged_state = _blend_brain_state_dicts_np(champ_st["state"], loser_st.get("state"), loser_alpha=loser_alpha)
                     mut_genes = _crossover_and_mutate_slot_genes(
                         slot_id=loser_slot,
@@ -3696,7 +3834,7 @@ def run_pbt_self_verification() -> bool:
       3. Strict `Barrier 1` (`torch` never imported in Coordinator or Arena Workers) & Zero Residual Files!
     """
     print("=" * 78)
-    print("  Arena PBT & Competitive Self-Play League v2.3.0 — Verification Suite")
+    print("  Arena PBT & Competitive Self-Play League v2.3.3 — Verification Suite")
     print("=" * 78)
 
     # 1. Verify Team-Perspective 180-degree Canonicalization Involution

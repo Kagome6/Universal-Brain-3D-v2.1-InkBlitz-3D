@@ -48,7 +48,9 @@ def apply_zero_gate(
     g = torch.tanh(gate)
     out = g * branch
     if training and torch.is_grad_enabled() and warm_gain > 0.0:
-        warm_eff = float(warm_gain) * (1.0 - g.detach().abs())
+        g_det = g.detach()
+        sign_dir = torch.where(g_det < -1e-4, -torch.ones_like(g_det), torch.ones_like(g_det))
+        warm_eff = float(warm_gain) * sign_dir * (1.0 - g_det.abs())
         out = out + warm_eff * (branch - branch.detach())
     return out
 

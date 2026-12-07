@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 brain3d_config_ipc.py — Universal 3D Embodiment Config, POMDP/SafetyShield Rules,
-Lock-Free SeqLock+CRC32 Shared-Memory Buses, Unity Wire Protocol & Retinotopic Helpers (v2.3.0)
+Lock-Free SeqLock+CRC32 Shared-Memory Buses, Unity Wire Protocol & Retinotopic Helpers (v2.3.3)
 ===============================================================================================
 Barrier 1 Guarantee: Strictly Zero-PyTorch (`"torch" not in sys.modules`).
 License: GNU General Public License v3.0 (GPL-3.0)
@@ -275,6 +275,15 @@ SYS_CMD_SLEEP_DONE = 2
 SYS_CMD_SHUTDOWN = 99
 
 
+def resolve_stage_world_bounds(stage_id: int) -> Tuple[Tuple[float, float, float], Tuple[float, float, float]]:
+    """Return authoritative Unity arena world bounds (world_min, world_max) for the given stage_id."""
+    if int(stage_id) == 3:
+        # Stage 3: Elongated Central Arena + Organic Curved Pockets + Grounded Outer Slopes (36m x 54m)
+        return (-18.0, 0.0, -27.0), (18.0, 6.0, 27.0)
+    # Stage 1 & Stage 2: 24m x 32m
+    return (-12.0, 0.0, -16.0), (12.0, 6.0, 16.0)
+
+
 @dataclass
 class Brain3DConfig:
     """Universal configuration for any 3D tactical, territorial, or action environment."""
@@ -347,6 +356,15 @@ class Brain3DConfig:
     broca_prior_gain: float = 1.0
     policy_temp: float = 0.34
     frac_memory_alpha: float = 0.52           # v2.3.2 Fractional calculus order alpha in [0.20, 0.88] (smaller = longer power-law tail)
+
+    def __post_init__(self) -> None:
+        # Automatically align world_min/world_max to Stage 3 (36x46m) when default 24x32m bounds were left unspecified
+        if (
+            int(self.default_stage_id) == 3
+            and tuple(self.world_min) == (-12.0, 0.0, -16.0)
+            and tuple(self.world_max) == (12.0, 6.0, 16.0)
+        ):
+            self.world_min, self.world_max = resolve_stage_world_bounds(3)
 
 
 # ==============================================================================
@@ -488,8 +506,8 @@ class MittagLefflerAdaptationBankO1:
         self.rel_rates = (self.lambdas / max(1e-6, lam_med)).astype(np.float64)
         self.num_poles = int(self.lambdas.size)
         self.init_val = float(init_val)
-        self.alpha = 0.52
-        self.weights = compute_mittag_leffler_weights(alpha, self.rel_rates)
+        self.alpha = float(np.clip(alpha, 0.15, 0.92))
+        self.weights = compute_mittag_leffler_weights(self.alpha, self.rel_rates)
         self.poles = np.full((self.num_poles, self.dim), self.init_val, dtype=np.float32)
 
     def set_alpha(self, alpha: float) -> None:
@@ -502,6 +520,18 @@ class MittagLefflerAdaptationBankO1:
     def reset(self, val: Optional[float] = None) -> None:
         v = self.init_val if val is None else float(val)
         self.poles.fill(v)
+
+    def reset_vec(self, x_vec: np.ndarray) -> None:
+        xv = np.asarray(x_vec, dtype=np.float32).reshape(self.dim)
+        self.poles[:] = xv[None, :]
+
+    def step_lowpass(self, x_vec: np.ndarray, dt: float) -> np.ndarray:
+        """Dimensionally exact O(1) fractional Mittag-Leffler low-pass filter (unit DC gain)."""
+        dt_c = max(1e-4, float(dt))
+        xv = np.asarray(x_vec, dtype=np.float32).reshape(self.dim)
+        dec = np.exp(-self.lambdas * dt_c).astype(np.float32)
+        self.poles = dec[:, None] * self.poles + (1.0 - dec[:, None]) * xv[None, :]
+        return (self.weights @ self.poles).astype(np.float32)
 
     def scale_all(self, factor: float) -> None:
         self.poles *= float(factor)

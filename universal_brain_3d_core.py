@@ -417,7 +417,7 @@ def _gpu_isolated_stage5_and_6_worker(tmp_dir: str, out_q: mp.Queue) -> None:
     engine.save_checkpoint(ckpt_p)
     meta_loaded = load_checkpoint_contract_meta(ckpt_p)
 
-    # 4. Whole-Brain Gradient Coverage & Safe S-4 Sleep Consolidation Audit (without caregiver_tokens)
+    # 4. Whole-Brain Gradient Coverage (all 12 core models incl. v2.3.1 protolang) & Safe S-4 Sleep Consolidation Audit
     engine._agent_states.clear()
     engine.replay.clear()
     engine.replay_priorities.clear()
@@ -427,6 +427,8 @@ def _gpu_isolated_stage5_and_6_worker(tmp_dir: str, out_q: mp.Queue) -> None:
         req_step["slot_id"] = 7
         req_step["episode_id"] = 99
         req_step["enable_learning"] = True
+        req_step["physics_tick"] = step_i * 6
+        req_step["caregiver_text"] = pack_protolang_wire_tag(step_i % 8, (step_i * 3) % 16, step_i % 8)
         req_step["fovea_patch"] = rng.uniform(0.0, 1.0, size=(FOVEA_H, FOVEA_W, FOVEA_C)).astype(np.float32)
         prop_step = prop.copy()
         prop_step[PROPRIO_IDX_HAZARD] = 0.72 if (step_i % 2 == 0) else 0.10
@@ -461,6 +463,7 @@ def _gpu_isolated_stage5_and_6_worker(tmp_dir: str, out_q: mp.Queue) -> None:
             "proto_embed": res_step["proto_embed"],
             "world_surprise": float(res_step["world_surprise"]),
             "self_surprise": float(res_step["self_surprise"]),
+            "ally_ref_targets": (step_i % 4, (step_i + 1) % 4, step_i % 5),
             "next_state": {
                 "fovea_patch": req_step["fovea_patch"],
                 "ventral_patch": derive_ventral_fallback_from_dorsal_16(req_step["fovea_patch"]),
@@ -477,7 +480,7 @@ def _gpu_isolated_stage5_and_6_worker(tmp_dir: str, out_q: mp.Queue) -> None:
     train_loss = engine._train_minibatch(batch_size=16)
     core_keys = (
         "foveal_enc", "hazard_net", "d3qn", "rssm", "slot_cortex",
-        "topo_adapter", "concept_grounder", "gwt", "self_model", "strat_tf", "broca",
+        "topo_adapter", "concept_grounder", "gwt", "self_model", "strat_tf", "broca", "protolang",
     )
     missing_grad_params = []
     nonfinite_grad_params = []
@@ -489,6 +492,18 @@ def _gpu_isolated_stage5_and_6_worker(tmp_dir: str, out_q: mp.Queue) -> None:
                 missing_grad_params.append(f"{mk}.{pn}")
             elif not bool(engine.torch.isfinite(p.grad).all().item()):
                 nonfinite_grad_params.append(f"{mk}.{pn}")
+
+    # Verify sign-aligned Shadow-Tangent Zero-Gate has NO negative-side gradient cancellation deadzone!
+    from brain3d_torch_models import apply_zero_gate
+    g_neg = engine.torch.nn.Parameter(engine.torch.tensor([-0.18], dtype=engine.torch.float32))
+    b_neg = engine.torch.tensor([1.0], dtype=engine.torch.float32, requires_grad=True)
+    y_neg = apply_zero_gate(g_neg, b_neg, training=True, warm_gain=0.22)
+    y_neg.sum().backward()
+    assert b_neg.grad is not None and float(b_neg.grad.item()) < -0.30, (
+        f"apply_zero_gate negative-side gradient deadzone detected: grad={b_neg.grad}"
+    )
+    # Verify core models return to eval() mode after training step
+    assert all(not engine.models[mk].training for mk in core_keys), "Core models should be in eval() outside training!"
 
     sleep_res = engine.run_sleep_consolidation(epochs=4)
     gwt_norm_mean = float(engine.models["gwt"].broadcast_norm.weight.mean().item())
@@ -1044,11 +1059,13 @@ def run_full_self_verification() -> bool:
         expected_1s = 1.0 / math.gamma(2.0 - 0.55)
         assert abs(val_1s - expected_1s) < 0.06, f"Caputo unit-ramp calibration off: got {val_1s:.4f}, expected {expected_1s:.4f}"
 
-        # Cerebellar FO-PD^mu strafe-juke suppression check:
+        # Cerebellar Mittag-Leffler fractional velocity low-pass filter checks:
+        # (a) High-frequency strafe-juke overshoot damping AND (b) exact 0% constant-velocity steady-state over-lead!
         cereb_juke = Cerebellar3DKinematicPredictorV2(Brain3DConfig(task_profile="turf_objective", frac_memory_alpha=0.45))
         ent_buf = np.zeros((MAX_ENTITIES, ENTITY_DIM), dtype=np.float32)
         lead_xs_frac: List[float] = []
         raw_extrap_xs: List[float] = []
+        v_proj_j = max(4.0, float(cereb_juke.profile.projectile_speed_mps))
         for tk in range(24):
             t_s = tk / 60.0
             omega = 22.0  # Fast ~3.5Hz left-right strafe juke
@@ -1058,9 +1075,26 @@ def run_full_self_verification() -> bool:
             ld_j, _, _, _ = cereb_juke.predict_lead_and_crossfire(np.array([0.0, 1.0, 0.0], dtype=np.float32), ent_buf, 1, dt=1.0 / 60.0)
             if tk >= 8:
                 lead_xs_frac.append(abs(float(ld_j[0])))
-                raw_extrap_xs.append(abs(px_j + vx_j * (8.0 / 22.0)))
-        assert float(np.mean(lead_xs_frac)) < float(np.mean(raw_extrap_xs)) * 0.85, (
-            f"Cerebellar FO-PD failed to damp strafe-juke overshoot: frac={np.mean(lead_xs_frac):.3f} vs raw={np.mean(raw_extrap_xs):.3f}"
+                raw_extrap_xs.append(abs(px_j + vx_j * (8.0 / v_proj_j)))
+        assert float(np.mean(lead_xs_frac)) < float(np.mean(raw_extrap_xs)) * 0.80, (
+            f"Cerebellar fractional low-pass failed to damp strafe-juke overshoot: frac={np.mean(lead_xs_frac):.3f} vs raw={np.mean(raw_extrap_xs):.3f}"
+        )
+        # (b) Constant-velocity linear tracking at t = 3.0s must have < 1% steady-state over-lead!
+        cereb_const = Cerebellar3DKinematicPredictorV2(Brain3DConfig(task_profile="turf_objective", frac_memory_alpha=0.52))
+        v_true_x = 4.0
+        for tk in range(180):
+            t_s = tk / 60.0
+            px_c = -6.0 + v_true_x * t_s
+            ent_buf[0] = [202.0, px_c, 1.0, 8.0, v_true_x, 0.0, 0.0, 0.5, float(SemanticTag.OPPONENT_AGENT), 0.95]
+            ld_c, _, _, _ = cereb_const.predict_lead_and_crossfire(np.array([px_c, 1.0, 0.0], dtype=np.float32), ent_buf, 1, dt=1.0 / 60.0)
+        # Exact ballistic lead at dist=8.0m with v_proj from profile:
+        v_p = max(4.0, float(cereb_const.profile.projectile_speed_mps))
+        t_hit_ex = 8.0 / v_p
+        for _ in range(2):
+            t_hit_ex = math.hypot(v_true_x * t_hit_ex, 8.0) / v_p
+        exact_lead_x = px_c + v_true_x * t_hit_ex
+        assert abs(float(ld_c[0]) - exact_lead_x) < 0.02, (
+            f"Cerebellar constant-velocity over-lead detected: got {ld_c[0]:.4f} vs exact {exact_lead_x:.4f}"
         )
 
         # Basal Ganglia rising vs subsiding fractional danger asymmetry at identical instantaneous hazard=0.36:
@@ -1436,7 +1470,7 @@ def build_cli_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--env", type=str, default="builtin_3d", choices=["builtin_3d", "unity_tcp"])
     ap.add_argument("--task-profile", type=str, default="turf_objective", choices=list(get_task_profile("universal_tactical") and ["universal_tactical", "turf_objective"]))
     ap.add_argument("--host", type=str, default="127.0.0.1")
-    ap.add_argument("--port", type=int, default=50055)
+    ap.add_argument("--port", type=int, default=38055)
     ap.add_argument("--ux-port", type=int, default=0)
     ap.add_argument("--duration", type=float, default=0.0, help="Run duration in seconds (0 = until interrupted or max-episodes)")
     ap.add_argument("--max-episodes", type=int, default=0)

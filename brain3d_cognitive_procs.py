@@ -335,9 +335,12 @@ def compute_oizumi_phi_g_2016(
     w_t /= max(1e-12, float(np.sum(w_t)))
     n_eff = 1.0 / max(1e-9, float(np.sum(w_t * w_t)))
 
-    x_mean = np.mean(mat_x, axis=1, keepdims=True)
+    # Exponentially weighted standardization consistent with weighted covariance `w_t` (eliminates trend-window mean bias)
+    w_all = np.power(0.98, np.arange(t_len - 1, -1, -1, dtype=np.float64))
+    w_all /= max(1e-12, float(np.sum(w_all)))
+    x_mean = np.sum(mat_x * w_all[None, :], axis=1, keepdims=True)
     x_c = mat_x - x_mean
-    x_std = np.std(x_c, axis=1, keepdims=True)
+    x_std = np.sqrt(np.maximum(0.0, np.sum((x_c * x_c) * w_all[None, :], axis=1, keepdims=True)))
     # Activity gate suppresses numerical noise amplification on dormant/flat modules while preserving true dynamics
     act_gate = np.clip(x_std / 0.08, 0.0, 1.0)
     z_5 = np.where(x_std > 1e-5, (x_c / np.maximum(x_std, 1e-5)) * act_gate, 0.0)
@@ -535,13 +538,13 @@ def compute_gene_modulated_mip_and_fr(
             or (float(mc[MC_COV_VALID]) > 0.5 and dot_cov > 0.25 and dn > 0.03)
         )
 
-        # Gentle continuous intrinsic drive (`scaf_w` anneals hand-crafted L2 compass priors -> 0.0 in v2.3 Autonomous Mode,
-        # while learned RSSM `adv[m]` and physical SafetyShield invariants remain active!)
+        # Gentle continuous intrinsic drive (`scaf_w` anneals hand-crafted L2 compass priors -> 0.0 in v2.3 Autonomous Mode;
+        # `pred_adv` is already fused once into `q_values` inside `infer_conscious_gwt_batch`, avoiding double-counting!)
         if not exposed_threat:
             q_star[m] += scaf_w * (
                 0.16 * curiosity_gain * max(0.0, dot_front)
                 + 0.18 * objective_gain * max(0.0, dot_obj)
-            ) + 0.20 * (float(adv[m]) - 0.5)
+            )
             if scaf_w > 0.0 and frontal_block and vb != VERB_IDLE_OBSERVE and dn > 0.05 and dot_thr < 0.30 and (m == CAND_IDX_FLANK_DETOUR or dot_obj > -0.15):
                 q_star[m] += scaf_w * 0.15 * flank_gain * (1.0 - max(0.0, dot_thr))
         elif is_escape_cand and shield_on:
@@ -825,6 +828,7 @@ def run_conscious_gwt_3d_process(
     prev_pi: Optional[np.ndarray] = None
     mod_hist: deque = deque(maxlen=48)
     last_mod_ep = -1
+    last_veto_act = False
     homeostasis = ActionStagnationHomeostasis3D(
         cfg.world_min, cfg.world_max, frac_alpha=float(getattr(cfg, "frac_memory_alpha", 0.52))
     )
@@ -919,6 +923,7 @@ def run_conscious_gwt_3d_process(
             if ep_id != last_mod_ep:
                 mod_hist.clear()
                 last_mod_ep = ep_id
+                last_veto_act = False
             mod_hist.append(extract_5module_activity_vec(gwt_out, sp_rec["mec_grid_code"], proprio, mc24))
 
             strat_cur_m = 1.0
@@ -950,7 +955,7 @@ def run_conscious_gwt_3d_process(
                     step_reward=float(w_rec["last_step_reward"]),
                     respawn_ev=respawn_ev,
                     ep_done=ep_done,
-                    veto_active=False,
+                    veto_active=last_veto_act,
                     ignition=float(gwt_out["ignition"]),
                     stagnation_level=float(homeostasis.stagnation_level),
                     inner_speech=mono_s,
@@ -994,6 +999,7 @@ def run_conscious_gwt_3d_process(
                 mip_info_out=mip_info,
             )
             prev_pi = pi.copy()
+            last_veto_act = bool(veto_act)
 
             # Optional early-training DAgger scaffold mixing (`beta_teacher == 0.0` in `pure_neural`)
             beta_t = compute_beta_teacher(cfg.policy_mode, transitions_seen, cfg.anneal_transitions)
@@ -1467,7 +1473,7 @@ def run_telemetry_console_3d_process(
     lang_bus = SharedSingleRegionBus(lang_shm_name, LANGUAGE3D_DTYPE, create=False)
     vc_bus = SharedSingleRegionBus(vision_cortex_shm_name, VISION_CORTEX3D_DTYPE, create=False) if vision_cortex_shm_name else None
 
-    ux_port = int(cfg.ux_telemetry_port) if int(cfg.ux_telemetry_port) > 0 else (int(cfg.unity_port) + 1 if int(cfg.unity_port) > 0 else 0)
+    ux_port = int(cfg.ux_telemetry_port) if int(cfg.ux_telemetry_port) > 0 else (int(cfg.unity_port) + 100 if int(cfg.unity_port) > 0 else 0)
     srv: Optional[socket.socket] = None
     conn: Optional[socket.socket] = None
     if ux_port > 0:
@@ -1477,7 +1483,8 @@ def run_telemetry_console_3d_process(
             srv.bind((cfg.unity_host, ux_port))
             srv.listen(1)
             srv.settimeout(0.05)
-        except OSError:
+        except OSError as exc:
+            print(f"[TelemetryConsoleProc][WARN] Failed to bind UX telemetry port {ux_port}: {exc}", file=sys.stderr, flush=True)
             srv = None
 
     seq = 0

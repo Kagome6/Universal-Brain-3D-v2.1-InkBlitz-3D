@@ -377,6 +377,23 @@ class WholeBrainNeuralEngineWrapper:
             self.load_depth_checkpoint(cfg.depth_weights_path)
         if self._anchor_weights is None:
             self._snapshot_anchor_weights()
+        self._set_core_models_mode(False)
+
+    def _set_core_models_mode(self, training: bool) -> None:
+        for k, m in self.models.items():
+            if k in ("d3qn_target", "depth_net"):
+                m.eval()
+            elif training:
+                m.train()
+            else:
+                m.eval()
+
+    @staticmethod
+    def _compute_survival_target(respawn: bool, next_hazard: float) -> float:
+        """Unified survival-head probability target calibrated against `survival_veto_threshold = 0.42`."""
+        if respawn:
+            return 0.05
+        return float(np.clip(1.0 - 0.70 * float(next_hazard), 0.12, 0.99))
 
     def _get_agent_state(self, slot_id: int, ep_id: int, respawn_flag: bool = False) -> Dict[str, Any]:
         st = self._agent_states.get(slot_id)
@@ -837,6 +854,7 @@ class WholeBrainNeuralEngineWrapper:
             sym_ids: List[int] = []
             mod_ids: List[int] = []
             proto_embs_list: List[np.ndarray] = []
+            proto_biases_list: List[np.ndarray] = []
             q_fused_list: List[np.ndarray] = []
             prov_cf32_list: List[np.ndarray] = []
             allow_broca = bool(getattr(self.cfg, "allow_broca_motor_bias", False))
@@ -847,6 +865,7 @@ class WholeBrainNeuralEngineWrapper:
                 sym_ids.append(sym_id)
                 mod_ids.append(mod_id)
                 proto_embs_list.append(proto_emb)
+                proto_biases_list.append(proto_bias.copy())
                 broca_bias = np.zeros(NUM_CANDIDATES, dtype=np.float32)
                 if allow_broca and ("lang_cand_bias" in req):
                     broca_bias = np.asarray(req["lang_cand_bias"], dtype=np.float32).reshape(NUM_CANDIDATES) * float(self.cfg.broca_prior_gain)
@@ -1035,7 +1054,7 @@ class WholeBrainNeuralEngineWrapper:
                 "proto_sym_id": int(sym_id),
                 "proto_mod_id": int(mod_id),
                 "proto_embed": proto_emb,
-                "proto_prior_bias": proto_bias,
+                "proto_prior_bias": proto_biases_list[i],
                 "topdown_goal_mode": int(mode_np[i]),
                 "topdown_focus_xyz": focus_xyz,
                 "vis_slot_coords": sc_np[i].astype(np.float32),
@@ -1163,11 +1182,13 @@ class WholeBrainNeuralEngineWrapper:
         horizon_w = (0.70, 0.20, 0.10)
         rssm_w_acc = 0.0
         rssm_w_sum = 0.0
+        last_item_used = committed_tr
 
         for k, item in enumerate(items):
             if k > 0 and int(item["episode_id"]) != ep0:
                 nstep_done = True
                 break
+            last_item_used = item
             r_k = float(item.get("reward_1step", item.get("reward", 0.0)))
             if not math.isfinite(r_k):
                 r_k = 0.0
@@ -1196,6 +1217,19 @@ class WholeBrainNeuralEngineWrapper:
         committed_tr["nstep_gamma"] = float(gam)
         committed_tr["nstep_done"] = bool(nstep_done)
         committed_tr["next_state_nstep"] = last_valid_ns
+        if last_item_used is not committed_tr:
+            t_ctx = last_item_used.get("_gpu_ctx")
+            if isinstance(t_ctx, dict):
+                committed_tr["nstep_tail_ctx"] = {
+                    "rssm_h": np.asarray(last_item_used.get("rssm_h", t_ctx.get("prev_h", np.zeros(RSSM_DETER_DIM, dtype=np.float32))), dtype=np.float32).copy(),
+                    "prev_st": np.asarray(t_ctx.get("prev_st", np.zeros(RSSM_STOCH_FLAT, dtype=np.float32)), dtype=np.float32).copy(),
+                    "chosen_cf": np.asarray(last_item_used.get("chosen_cand_feat32", np.zeros(CFEAT_DIM, dtype=np.float32)), dtype=np.float32).copy(),
+                    "gwt_w": np.asarray(last_item_used.get("gwt_workspace", t_ctx.get("prev_gwt", np.zeros(GWT_DIM, dtype=np.float32))), dtype=np.float32).copy(),
+                    "prev_hab": np.asarray(t_ctx.get("prev_hab", np.full(5, 0.2, dtype=np.float32)), dtype=np.float32).copy(),
+                    "strat_seq": np.asarray(t_ctx.get("strat_seq", np.zeros((8, GWT_DIM + SELF_MODEL_DIM + MEM_COMPASS_DIM), dtype=np.float32)), dtype=np.float32).copy(),
+                    "prev_comp": np.asarray(last_item_used.get("mem_compass", t_ctx.get("prev_comp", np.zeros(MEM_COMPASS_DIM, dtype=np.float32))), dtype=np.float32).copy(),
+                    "self_surp": float(last_item_used.get("self_surprise", t_ctx.get("prev_self_surp", 0.0))),
+                }
 
         wsurp = float(committed_tr.get("world_surprise", 0.2))
         if not math.isfinite(wsurp):
@@ -1380,6 +1414,13 @@ class WholeBrainNeuralEngineWrapper:
         return seq
 
     def _train_minibatch(self, batch_size: int = 16, dreaming_noise: float = 0.0) -> float:
+        self._set_core_models_mode(True)
+        try:
+            return self._train_minibatch_impl(batch_size=batch_size, dreaming_noise=dreaming_noise)
+        finally:
+            self._set_core_models_mode(False)
+
+    def _train_minibatch_impl(self, batch_size: int = 16, dreaming_noise: float = 0.0) -> float:
         torch = self.torch
         F = self.F
         n_buf = len(self.replay)
@@ -1457,7 +1498,7 @@ class WholeBrainNeuralEngineWrapper:
         dones_1step = self._t([1.0 if b.get("done_1step", b.get("done") or b.get("respawn")) else 0.0 for b in batch], torch.float32)
 
         haz_tgt = self._t([float(b.get("next_hazard", 0.0)) for b in batch], torch.float32)
-        surv_tgt = self._t([0.05 if b.get("respawn") else float(np.clip(1.0 - 0.42 * float(b.get("next_hazard", 0.0)), 0.25, 0.99)) for b in batch], torch.float32)
+        surv_tgt = self._t([self._compute_survival_target(bool(b.get("respawn")), float(b.get("next_hazard", 0.0))) for b in batch], torch.float32)
         adv_tgt = self._t([1.0 if float(b.get("obj_adv_delta", 0.0)) > 0.002 or float(b.get("reward_1step", b["reward"])) > 0.05 else 0.35 for b in batch], torch.float32)
 
         # Strictly separate 1-step next_state (`s_{t+1}` for visual predictive coding) vs N-step next_state (`s_{t+n}` for Double-DQN)
@@ -1577,6 +1618,10 @@ class WholeBrainNeuralEngineWrapper:
         q_chosen = q_all.gather(1, chosen_idx.unsqueeze(1)).squeeze(1)
 
         with torch.no_grad():
+            # Unmasked clean Q-values for downstream auxiliary heads & unbiased PER priority updates
+            q_clean, _ = self.models["d3qn"](z_eff.detach(), gwt_live.detach(), h_post.detach(), mec, hd, prop, comp, c_feats)
+            q_clean_chosen = q_clean.gather(1, chosen_idx.unsqueeze(1)).squeeze(1)
+
             # 1-step next-slot teacher target strictly from `s_{t+1}` (`nvis8_1`)
             n_pred_v8_1, _ = self.models["slot_cortex"].predict_next_visual_field(
                 slots, slot_aux["pixel_stats"], s_coords, chosen_cf, rssm_h=h_post
@@ -1586,31 +1631,85 @@ class WholeBrainNeuralEngineWrapper:
                 nvis8_1, pred_err_16=n_perr_16_1, topdown_gain_16=topdown_gain_16, return_aux=True
             )
 
-            # N-step bootstrap value strictly from `s_{t+n}` (`nfov_n`, `nvis8_n`, `nprop_n`, `ncomp_n`, ...)
+            # N-step bootstrap value strictly from `s_{t+n}` anchored at step `t+n-1` (`nstep_tail_ctx` when available)
+            has_tail_flags = [isinstance(b.get("nstep_tail_ctx"), dict) for b in batch]
+            if any(has_tail_flags):
+                tail_h = torch.stack([
+                    self._t(b["nstep_tail_ctx"]["rssm_h"], torch.float32) if has_tail_flags[i] else h_post[i]
+                    for i, b in enumerate(batch)
+                ], dim=0)
+                tail_st = torch.stack([
+                    self._t(b["nstep_tail_ctx"]["prev_st"], torch.float32) if has_tail_flags[i] else post_st[i]
+                    for i, b in enumerate(batch)
+                ], dim=0)
+                tail_act = torch.stack([
+                    self._t(b["nstep_tail_ctx"]["chosen_cf"], torch.float32) if has_tail_flags[i] else chosen_cf[i]
+                    for i, b in enumerate(batch)
+                ], dim=0)
+                tail_gwt = torch.stack([
+                    self._t(b["nstep_tail_ctx"]["gwt_w"], torch.float32) if has_tail_flags[i] else gwt_live[i]
+                    for i, b in enumerate(batch)
+                ], dim=0)
+                tail_hab = torch.stack([
+                    self._t(b["nstep_tail_ctx"]["prev_hab"], torch.float32) if has_tail_flags[i] else (0.85 * prev_hab_t[i] + 0.15 * alp_live[i])
+                    for i, b in enumerate(batch)
+                ], dim=0)
+                tail_comp = torch.stack([
+                    self._t(b["nstep_tail_ctx"]["prev_comp"], torch.float32) if has_tail_flags[i] else comp[i]
+                    for i, b in enumerate(batch)
+                ], dim=0)
+                tail_ssurp = torch.stack([
+                    z.new_tensor(float(b["nstep_tail_ctx"]["self_surp"])) if has_tail_flags[i] else self_surp_live[i]
+                    for i, b in enumerate(batch)
+                ], dim=0)
+                n_snap_1 = torch.cat([gwt_live, self_cur, comp], dim=-1).unsqueeze(1)
+                n_strat_seq_1 = torch.cat([strat_seq_t[:, 1:, :], n_snap_1], dim=1)
+                n_strat_seq = torch.stack([
+                    self._t(b["nstep_tail_ctx"]["strat_seq"], torch.float32) if has_tail_flags[i] else n_strat_seq_1[i]
+                    for i, b in enumerate(batch)
+                ], dim=0)
+            else:
+                tail_h, tail_st, tail_act = h_post, post_st, chosen_cf
+                tail_gwt = gwt_live
+                tail_hab = torch.clamp(0.85 * prev_hab_t + 0.15 * alp_live, 0.02, 0.98)
+                tail_comp = comp
+                tail_ssurp = self_surp_live
+                n_snap = torch.cat([gwt_live, self_cur, comp], dim=-1).unsqueeze(1)
+                n_strat_seq = torch.cat([strat_seq_t[:, 1:, :], n_snap], dim=1)
+
             nz_n = self.models["foveal_enc"](nfov_n, nprop_n, ncomp_n)
             nslots_n, ns_coords_n, _, nslot_aux_n = self.models["slot_cortex"](
-                nvis8_n, topdown_gain_16=topdown_gain_16, return_aux=True
+                nvis8_n,
+                topdown_gain_16=topdown_gain_16,
+                td_context=torch.cat([tail_gwt, tail_h], dim=-1),
+                return_aux=True,
             )
-            nz_perc_n = torch.tanh(nz_n + nslot_aux_n["delta_z"])
+            nz_perc_n = torch.tanh(nz_n + nslot_aux_n["delta_z"] + 0.30 * z_td)
             nhaz_n = self.models["hazard_net"](nz_perc_n, nprop_n, ncomp_n)
             nslot_ctx64_n = self.models["topo_adapter"](nslots_n, nmec_n, nhd_n, ncomp_n)
-            nh_next_n, npost_st_n, _, _ = self.models["rssm"].observe_step(
-                h_post, post_st, chosen_cf, nz_perc_n, nslot_ctx64_n, nprop_n, ncomp_n
+            nh_next_n, npost_st_n, np_post_n, np_prior_n = self.models["rssm"].observe_step(
+                tail_h, tail_st, tail_act, nz_perc_n, nslot_ctx64_n, nprop_n, ncomp_n
             )
-            n_snap = torch.cat([gwt_live, self_cur, comp], dim=-1).unsqueeze(1)
-            n_strat_seq = torch.cat([strat_seq_t[:, 1:, :], n_snap], dim=1)
-            n_meta_err9 = torch.cat([self_err_live, self_surp_live.unsqueeze(-1)], dim=-1)
+            n_meta_err9 = torch.cat([self_err_live, tail_ssurp.unsqueeze(-1)], dim=-1)
             n_strat_emb, _, _ = self.models["strat_tf"](n_strat_seq, meta_err9=n_meta_err9)
+            nkl_n = (np_post_n * (torch.log(np_post_n + 1e-7) - torch.log(np_prior_n + 1e-7))).sum(dim=(-1, -2)) / float(RSSM_STOCH_CATS)
+            n_nov5 = torch.stack([
+                n_perr_16_1.mean(dim=(1, 2, 3)) * 2.4,
+                torch.clamp((ncomp_n - tail_comp).norm(dim=-1) * 0.95, 0.0, 2.0),
+                nkl_n * 1.35,
+                nhaz_n * 1.15 + 0.45 * torch.clamp(0.35 - nprop_n[:, PROPRIO_IDX_RESOURCE_CARRIER], min=0.0),
+                tail_ssurp * 1.80,
+            ], dim=-1)
             ngwt_base, _, nign, _ = self.models["gwt"](
                 nz_perc_n, nslot_ctx64_n, nmec_n, nhd_n, ncomp_n, nh_next_n, npost_st_n, nprop_n, nhaz_n, n_strat_emb,
-                gwt_live, meta_salience=self_surp_live,
+                tail_gwt, meta_salience=tail_ssurp, hab_trace=tail_hab, novelty_5=n_nov5,
             )
             ndelta_gwt, _ = self.models["topo_adapter"].compute_topdown_spotlight(
                 ngwt_base, nslot_aux_n["feat16"], nslots_n, ns_coords_n
             )
             ngwt = ngwt_base + ndelta_gwt
             nz_td = (0.08 + 0.24 * nign).unsqueeze(-1) * self.models["gwt"].topdown_z(ngwt)
-            nz_eff = torch.tanh(nz_perc_n + nz_td)
+            nz_eff = torch.tanh(nz_perc_n + 0.70 * nz_td)
             nq_online, _ = self.models["d3qn"](nz_eff, ngwt, nh_next_n, nmec_n, nhd_n, nprop_n, ncomp_n, ncf_n)
             best_next = torch.argmax(nq_online, dim=-1, keepdim=True)
             nq_targ, _ = self.models["d3qn_target"](nz_eff, ngwt, nh_next_n, nmec_n, nhd_n, nprop_n, ncomp_n, ncf_n)
@@ -1702,7 +1801,7 @@ class WholeBrainNeuralEngineWrapper:
             )
             surv_seq_tgt = self._t(
                 [[
-                    0.05 if ck[k].get("respawn") else float(np.clip(1.0 - 0.85 * float(ck[k].get("next_hazard", 0.0)), 0.05, 0.99))
+                    self._compute_survival_target(bool(ck[k].get("respawn")), float(ck[k].get("next_hazard", 0.0)))
                     for k in range(4)
                 ] for ck in c_tuples],
                 torch.float32,
@@ -1879,18 +1978,18 @@ class WholeBrainNeuralEngineWrapper:
         )
 
         mode_q = torch.stack([
-            q_all[:, CAND_IDX_FRONTIER_TURF],
-            q_all[:, CAND_IDX_OBJECTIVE_ADVANCE],
-            torch.maximum(q_all[:, CAND_IDX_STRAFE_RIGHT_ENGAGE], q_all[:, CAND_IDX_SHIELD_OR_BURST]),
+            q_clean[:, CAND_IDX_FRONTIER_TURF],
+            q_clean[:, CAND_IDX_OBJECTIVE_ADVANCE],
+            torch.maximum(q_clean[:, CAND_IDX_STRAFE_RIGHT_ENGAGE], q_clean[:, CAND_IDX_SHIELD_OR_BURST]),
             torch.maximum(
-                q_all[:, CAND_IDX_EVADE_REFUGE],
-                torch.maximum(q_all[:, CAND_IDX_RALLY_OR_PICKUP], q_all[:, CAND_IDX_IDLE_OBSERVE]),
+                q_clean[:, CAND_IDX_EVADE_REFUGE],
+                torch.maximum(q_clean[:, CAND_IDX_RALLY_OR_PICKUP], q_clean[:, CAND_IDX_IDLE_OBSERVE]),
             ),
-            q_all[:, CAND_IDX_FLANK_DETOUR],
+            q_clean[:, CAND_IDX_FLANK_DETOUR],
         ], dim=-1).detach()
         cand_to_mode = self._t(CAND_TO_GOAL_MODE_TUPLE, torch.long)
         chosen_mode = cand_to_mode[chosen_idx]
-        td_adv_pos = F.relu(td_target.detach() - q_chosen.detach()).clamp(0.0, 3.0).unsqueeze(1)
+        td_adv_pos = F.relu(td_target.detach() - q_clean_chosen.detach()).clamp(0.0, 3.0).unsqueeze(1)
         mode_q = mode_q.scatter_add(1, chosen_mode.unsqueeze(1), td_adv_pos)
         mode_tgt_probs = F.softmax(mode_q / 0.45, dim=-1)
         mode_log_probs = F.log_softmax(mode_logits, dim=-1)
@@ -1925,7 +2024,7 @@ class WholeBrainNeuralEngineWrapper:
             2.0 * prop[:, PROPRIO_IDX_SURFACE_POSTURE] - 1.0,
             2.0 * prop[:, PROPRIO_IDX_CAN_COMMIT] - 1.0,
             2.0 * prop[:, PROPRIO_IDX_OBJ_PROGRESS] - 1.0,
-            torch.tanh(q_chosen.detach() / 8.0),
+            torch.tanh(q_clean_chosen.detach() / 8.0),
             torch.tanh(kl_vec.detach() - 0.5),
         ], dim=-1), -1.0, 1.0)
         loss_self = 0.25 * F.smooth_l1_loss(self_cur, self_tgt8) + 0.22 * F.mse_loss(self_pred, self_cur.detach())
@@ -1959,7 +2058,7 @@ class WholeBrainNeuralEngineWrapper:
             slot_coords=s_coords.detach(),
             proto_ids=proto_ids_t,
         )
-        q_center = q_all.detach() - q_all.detach().mean(dim=-1, keepdim=True)
+        q_center = q_clean.detach() - q_clean.detach().mean(dim=-1, keepdim=True)
         bias_pred = 0.25 * self.models["broca"].cand_bias_head(broca_h.detach())
         bias_loss = F.mse_loss(bias_pred, 0.25 * torch.tanh(q_center / 2.0))
         loss_lang = 0.20 * tf_l + 0.15 * align_l + 0.05 * bias_loss
@@ -2053,14 +2152,14 @@ class WholeBrainNeuralEngineWrapper:
             for p, pt in zip(self.models["d3qn"].parameters(), self.models["d3qn_target"].parameters()):
                 pt.data.mul_(0.985).add_(p.data * 0.015)
 
-        # Refresh sampled priorities in O(1) & consolidate centered multi-verb RVQ symbol priors (`v2.3`)
+        # Refresh sampled priorities in O(1) using unmasked clean Q & consolidate centered multi-verb RVQ priors (`v2.3`)
         with torch.no_grad():
-            td_errs = torch.abs(q_chosen - td_target).cpu().numpy()
+            td_errs = torch.abs(q_clean_chosen - td_target).cpu().numpy()
             for k_pos, buf_idx in enumerate(idxs):
                 self.replay.update_priority(int(buf_idx), float(max(0.10, td_errs[k_pos] + 0.15)))
 
-            q_adv_t = q_all.detach() - q_all.detach().mean(dim=-1, keepdim=True)
-            td_delta_col = (0.50 * (td_target.detach() - q_chosen.detach())).clamp(-2.5, 2.5).unsqueeze(1)
+            q_adv_t = q_clean.detach() - q_clean.detach().mean(dim=-1, keepdim=True)
+            td_delta_col = (0.50 * (td_target.detach() - q_clean_chosen.detach())).clamp(-2.5, 2.5).unsqueeze(1)
             q_adv_t = q_adv_t.scatter_add(1, chosen_idx.unsqueeze(1), td_delta_col)
             c_verbs_np = np.argmax(c_feats[:, :, CFEAT_VERB_ONEHOT_BASE : CFEAT_VERB_ONEHOT_BASE + NUM_MOTOR_VERBS].detach().cpu().numpy(), axis=-1)
             self.rvq.consolidate_batch_advantages(
@@ -2221,11 +2320,14 @@ class WholeBrainNeuralEngineWrapper:
             self.rvq.load_state_dict(state["rvq"])
         self.optimizer.zero_grad(set_to_none=True)
         self.optimizer.state.clear()
+        self._agent_states.clear()
+        self._clear_temporal_queues()
         if lr_scale is not None:
             new_lr = 2.8e-4 * float(np.clip(lr_scale, 0.30, 2.50))
             for pg in self.optimizer.param_groups:
                 pg["lr"] = new_lr * float(pg.get("lr_mult", 1.0))
         self._snapshot_anchor_weights()
+        self._set_core_models_mode(False)
 
     def save_checkpoint(self, path: str, extra_meta: Optional[Dict[str, Any]] = None) -> None:
         if not path:

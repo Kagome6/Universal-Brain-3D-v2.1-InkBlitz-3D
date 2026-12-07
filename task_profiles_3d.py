@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-task_profiles_3d.py — Pluggable Task Semantic Ontology, Proprioception Contract & Optional DAgger Profiles (v2.3.0)
+task_profiles_3d.py — Pluggable Task Semantic Ontology, Proprioception Contract & Optional DAgger Profiles (v2.3.3)
 ===================================================================================================================
 Separates game-specific affordance semantics, proprioception channel conventions, grounded Japanese
 telemetry vocabulary, and optional early-training DAgger scaffolds from the domain-agnostic brain core
@@ -539,10 +539,11 @@ def compute_task_scaffold_targets(
         b_pos = spatial_rec.get("believed_self_pos") if isinstance(spatial_rec, dict) else spatial_rec["believed_self_pos"]
     else:
         b_pos = None
+    wmin_a = np.asarray(world_min, dtype=np.float32)
+    wmax_a = np.asarray(world_max, dtype=np.float32)
+    span_xz = np.maximum(1.0, (wmax_a - wmin_a)[[0, 2]])
+    max_diag_m = float(math.hypot(float(span_xz[0]), float(span_xz[1])))
     if b_pos is not None:
-        wmin_a = np.asarray(world_min, dtype=np.float32)
-        wmax_a = np.asarray(world_max, dtype=np.float32)
-        span_xz = np.maximum(1.0, (wmax_a - wmin_a)[[0, 2]])
         norm_xz = np.clip((np.asarray(b_pos, dtype=np.float32)[[0, 2]] - wmin_a[[0, 2]]) / span_xz, 0.0, 1.0)
         ego_xz = 2.0 * norm_xz - 1.0
     else:
@@ -605,15 +606,17 @@ def compute_task_scaffold_targets(
                 elif verb in (VERB_RELEASE_PLACE, VERB_IMPULSE_PUSH) and has_fire and (under_threat or surf_adv < 0.45):
                     q_m += 1.25
             elif float(mc[3]) > 0.5:
-                if shielded_obj and has_fire and float(mc[2]) <= 0.24:
-                    # Breakable/shielded objective within ~8.4m firing range: favor standoff ranged fire (M5/M0 standoff/M2) over walking into blast
+                dist_obj_m = float(mc[2]) * max_diag_m
+                engage_range_m = float(prof.ranged_engage_max_m) + 0.80
+                if shielded_obj and has_fire and dist_obj_m <= engage_range_m:
+                    # Breakable/shielded objective within metric firing range: favor standoff ranged fire (M5/M0 standoff/M2) over walking into blast
                     if m == 5 and verb in (VERB_RELEASE_PLACE, VERB_IMPULSE_PUSH):
                         q_m += 2.45
-                    elif m == 0 and verb == VERB_RELEASE_PLACE and float(mc[2]) >= 0.10:
+                    elif m == 0 and verb == VERB_RELEASE_PLACE and dist_obj_m >= 3.80:
                         q_m += 2.05
                     elif verb == VERB_RELEASE_PLACE:
                         q_m += 1.35 + 0.60 * dot_obj
-                    elif m == 0 and float(mc[2]) < 0.10:
+                    elif m == 0 and dist_obj_m < 3.80:
                         q_m -= 1.25
                         surv_m = min(surv_m, 0.28)
                     else:

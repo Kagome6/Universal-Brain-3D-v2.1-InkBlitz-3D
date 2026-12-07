@@ -1237,6 +1237,9 @@ class EntorhinalHippocampal3DEngineV2:
             self.field_map.reset_full_episode()
 
         self.active_gaze_ypd = np.array([float(init_yp[0]), float(init_yp[1]), 6.0], dtype=np.float32)
+        self._gaze_yaw_frac_diff.reset(
+            np.array([math.cos(float(init_yp[0])), math.sin(float(init_yp[0]))], dtype=np.float32)
+        )
         self.saccade_hold_ticks = 0
         self.scan_hold_ticks = 0
         self.scan_target_yaw = float(init_yp[0])
@@ -1313,6 +1316,9 @@ class EntorhinalHippocampal3DEngineV2:
             self.pose_cov = 0.04
             self.slot_foveate_ticks = 0
             self.slot_foveate_cooldown = 0
+            self._gaze_yaw_frac_diff.reset(
+                np.array([math.cos(float(true_yp[0])), math.sin(float(true_yp[0]))], dtype=np.float32)
+            )
             self.field_map.on_mid_episode_respawn(true_pos)
             # Clear transient short-lived hostile slots while keeping landmarks & objective
             stale_ids = [
@@ -1850,7 +1856,7 @@ class Cerebellar3DKinematicPredictorV2:
     def __init__(self, cfg: Brain3DConfig):
         self.cfg = cfg
         self.profile = get_task_profile(cfg.task_profile)
-        self._ent_frac_filters: Dict[int, Tuple[CaputoFractionalDiffO1, int, int]] = {}
+        self._ent_frac_filters: Dict[int, Tuple[MittagLefflerAdaptationBankO1, np.ndarray, int, int]] = {}
         self._step_seq: int = 0
 
     def reset_filters(self) -> None:
@@ -1867,7 +1873,7 @@ class Cerebellar3DKinematicPredictorV2:
         """Returns `(lead_aim_xyz, scene_opportunity_prob, local_kinetic_risk, max_scene_speed)`."""
         self._step_seq += 1
         dt_c = float(np.clip(dt, 1.0 / 240.0, 0.20))
-        frac_mu = float(np.clip(0.55 + 0.30 * float(getattr(self.cfg, "frac_memory_alpha", 0.52)), 0.60, 0.84))
+        frac_alpha = float(np.clip(getattr(self.cfg, "frac_memory_alpha", 0.52), 0.18, 0.88))
         v_proj = max(4.0, float(self.profile.projectile_speed_mps))
         lead_xyz = np.zeros(3, dtype=np.float32)
         best_target_score = -1.0
@@ -1896,29 +1902,24 @@ class Cerebellar3DKinematicPredictorV2:
                         local_risk = max(local_risk, float(np.clip((4.2 - dist) / 2.6 * conf, 0.0, 1.0)))
                     continue
 
-                # Fractional-Order FO-PD^mu anti-juke velocity estimation (exact `vel` on 1st observation)
+                # Dimensionally exact O(1) Mittag-Leffler fractional velocity low-pass filter (`[m/s] -> [m/s]`):
+                # Unit DC gain (0% steady-state over-lead on constant-velocity targets) + power-law strafe-juke damping!
                 eff_vel = vel
                 if eid > 0 and eid != EntorhinalHippocampal3DEngineV2.ACOUSTIC_PHANTOM_ID:
                     entry = self._ent_frac_filters.get(eid)
-                    if entry is None or (self._step_seq - entry[2]) > 18:
-                        flt = CaputoFractionalDiffO1(dim=3, alpha=frac_mu, tau_poles=(0.12, 0.42, 1.50))
-                        flt.reset(pos)
-                        self._ent_frac_filters[eid] = (flt, 1, self._step_seq)
+                    if entry is None or (self._step_seq - entry[3]) > 18 or float(np.linalg.norm(pos - entry[1])) > 3.5:
+                        flt = MittagLefflerAdaptationBankO1(dim=3, alpha=frac_alpha, tau_poles=(0.06, 0.20, 0.60))
+                        flt.reset_vec(vel)
+                        self._ent_frac_filters[eid] = (flt, pos.copy(), 1, self._step_seq)
                     else:
-                        flt, obs_cnt, _ = entry
-                        flt.set_alpha(frac_mu)
-                        d_mu_pos = flt.step(pos, dt_c)
-                        # Reset on teleport/respawn jump (`> 3.5m` in one step)
-                        if float(np.linalg.norm(d_mu_pos)) > 35.0:
-                            flt.reset(pos)
-                            self._ent_frac_filters[eid] = (flt, 1, self._step_seq)
-                        else:
-                            obs_cnt_next = min(64, obs_cnt + 1)
-                            self._ent_frac_filters[eid] = (flt, obs_cnt_next, self._step_seq)
-                            if obs_cnt_next >= 3:
-                                w_frac = float(np.clip((obs_cnt_next - 2) * 0.24, 0.0, 0.72))
-                                v_frac = np.clip(d_mu_pos * math.gamma(2.0 - frac_mu), -14.0, 14.0)
-                                eff_vel = ((1.0 - w_frac) * vel + w_frac * v_frac).astype(np.float32)
+                        flt, _, obs_cnt, _ = entry
+                        flt.set_alpha(frac_alpha)
+                        v_filt = np.clip(flt.step_lowpass(vel, dt_c), -14.0, 14.0)
+                        obs_cnt_next = min(64, obs_cnt + 1)
+                        self._ent_frac_filters[eid] = (flt, pos.copy(), obs_cnt_next, self._step_seq)
+                        if obs_cnt_next >= 3:
+                            w_frac = float(np.clip((obs_cnt_next - 2) * 0.24, 0.0, 0.78))
+                            eff_vel = ((1.0 - w_frac) * vel + w_frac * v_filt).astype(np.float32)
 
                 # Iterative ballistic interception time `t_hit` + parabolic gravity compensation
                 t_hit = dist / v_proj
