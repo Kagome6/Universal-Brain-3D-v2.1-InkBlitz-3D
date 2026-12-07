@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-arena_pbt_trainer.py — 1-GPU Parallel Multi-Arena PBT & Competitive Self-Play League Trainer (v2.3.4)
+arena_pbt_trainer.py — 1-GPU Parallel Multi-Arena PBT & Competitive Self-Play League Trainer (v2.4.0)
 =====================================================================================================
 Encapsulates simultaneous multi-environment execution (`builtin_3d` parallel worker processes OR
 `unity_tcp` multi-port simultaneous arenas inside a single Unity instance) + Population-Based
@@ -1250,6 +1250,7 @@ class LocalCpuBrainAgentDriver:
         self.latest_ego_ref_targets: Tuple[int, int, int] = (0, 0, 0)
         self.latest_radio_wire_str: str = ""
         self._last_alive_pos_xz: Optional[np.ndarray] = None
+        self._last_alive_pos_y: Optional[float] = None
 
     @staticmethod
     def _resp_stash_for(resp_q: Any) -> Dict[int, Any]:
@@ -1367,9 +1368,12 @@ class LocalCpuBrainAgentDriver:
         respawn_ev = bool(sp_out["respawn_event_flag"])
         if respawn_ev and self._last_alive_pos_xz is not None:
             self.hippo.field_map.register_strategic_hazard_scar(
-                float(self._last_alive_pos_xz[0]), float(self._last_alive_pos_xz[1])
+                float(self._last_alive_pos_xz[0]),
+                float(self._last_alive_pos_xz[1]),
+                dead_y=self._last_alive_pos_y,
             )
         self._last_alive_pos_xz = np.asarray(sp_out["believed_self_pos"][[0, 2]], dtype=np.float32).copy()
+        self._last_alive_pos_y = float(sp_out["believed_self_pos"][1])
 
         rid_gwt: Optional[int] = None
         want_cog = want_cog_pre or respawn_ev
@@ -1634,6 +1638,7 @@ class LocalCpuBrainAgentDriver:
                         "mec_grid_code": sp_out["mec_grid_code"].copy(),
                         "hd_ring_code": sp_out["hd_ring_code"].copy(),
                         "cand_feats32": gwt_out["cand_feats32"].copy(),
+                        "friendly_turf_ratio": float(sp_out["friendly_turf_ratio"]),
                     }
                     self._rpc("record_transition", self.pending_tr)
                     self.transitions_sent += 1
@@ -1663,6 +1668,7 @@ class LocalCpuBrainAgentDriver:
                     "proto_embed": gwt_out["proto_embed"].copy(),
                     "world_surprise": float(gwt_out["world_surprise"]),
                     "self_surprise": self.last_self_surprise,
+                    "friendly_turf_ratio": float(sp_out["friendly_turf_ratio"]),
                     "beta_teacher": float(beta_t),
                 }
                 if beta_t > 0.02:
@@ -3844,7 +3850,7 @@ def run_pbt_self_verification() -> bool:
       3. Strict `Barrier 1` (`torch` never imported in Coordinator or Arena Workers) & Zero Residual Files!
     """
     print("=" * 78)
-    print("  Arena PBT & Competitive Self-Play League v2.3.4 — Verification Suite")
+    print("  Arena PBT & Competitive Self-Play League v2.4.0 — Verification Suite")
     print("=" * 78)
 
     # 1. Verify Team-Perspective 180-degree Canonicalization Involution

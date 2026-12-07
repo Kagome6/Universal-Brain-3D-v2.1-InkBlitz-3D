@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 brain3d_neural_engine.py — Emergent RVQ Symbols, PER RingBuffer, Whole-Brain Continual
-Learner (`WholeBrainNeuralEngineWrapper`), RPC Client & `GPUInferenceProcess` (P2, v2.3.0)
+Learner (`WholeBrainNeuralEngineWrapper`), RPC Client & `GPUInferenceProcess` (P2, v2.4.0)
 ==========================================================================================
 Barrier 1 Guarantee:
   Zero top-level `torch` imports! `torch` and `brain3d_torch_models` are imported strictly
@@ -342,10 +342,15 @@ class WholeBrainNeuralEngineWrapper:
         self.optimizer = torch.optim.AdamW(opt_groups, lr=self.base_lr, weight_decay=1e-4)
         self.depth_optimizer = torch.optim.AdamW(self.models["depth_net"].parameters(), lr=6.0e-4, weight_decay=1e-5)
 
-        # Replay (O(1) Ring Buffer + PER Importance Sampling) & Per-Slot N-Step / 4-Step Chunk Queues
+        # Replay (O(1) Ring Buffer + PER Importance Sampling) & Per-Slot N-Step / 4-Step Chunk / Long-Horizon Backfill Queues
+        self._world_min_np = np.asarray(cfg.world_min, dtype=np.float32)
+        self._world_max_np = np.asarray(cfg.world_max, dtype=np.float32)
+        self._world_span_np = np.maximum(1.0, self._world_max_np - self._world_min_np)
+        self._world_max_diag = float(math.hypot(float(self._world_span_np[0]), float(self._world_span_np[2])))
         self.max_replay = 4096
         self._nstep_queues: Dict[int, deque] = {}
         self._slot_chunk4_win: Dict[int, deque] = {}
+        self._long_horizon_queues: Dict[int, deque] = {}
         self.chunk4_ring: deque = deque(maxlen=1024)
         self.replay = PrioritizedReplayRingBuffer(
             capacity=self.max_replay,
@@ -705,8 +710,8 @@ class WholeBrainNeuralEngineWrapper:
             nov_s = t_prev_ssurp * 1.80
             t_nov5 = torch.stack([nov_p, nov_i, nov_w, nov_m, nov_s], dim=-1)
 
-            strat_emb_raw, mode_logits_raw, focus_off_raw = self.models["strat_tf"](
-                self._t(strat_seq, torch.float32), meta_err9=t_meta_err9
+            strat_emb_raw, mode_logits_raw, focus_off_raw, wpred8_inf = self.models["strat_tf"](
+                self._t(strat_seq, torch.float32), meta_err9=t_meta_err9, rssm_h=h_next, return_world_pred=True
             )
             t_ally_oh = self._t(ally_oh_np, torch.float32)
             t_val_ally = self._t(val_ally_np, torch.float32)
@@ -721,7 +726,7 @@ class WholeBrainNeuralEngineWrapper:
                 )
                 strat_emb = strat_emb_raw + d_strat64
                 mode_logits = self.models["strat_tf"].goal_mode_head(strat_emb)
-                focus_off_xz = self.models["strat_tf"].focus_offset_head(strat_emb) * 5.0
+                focus_off_xz = self.models["strat_tf"].compute_focus_with_opp_anticipation(strat_emb, wpred8_inf)
             else:
                 d_strat64 = None
                 d_gwt128 = None
@@ -829,6 +834,7 @@ class WholeBrainNeuralEngineWrapper:
             sc_np = s_coords.cpu().numpy()
             sv_np = s_val.cpu().numpy()
             sctx_np = slot_ctx64.cpu().numpy()
+            wpred8_inf_np = wpred8_inf.cpu().numpy() if wpred8_inf is not None else np.zeros((bsz, 8), dtype=np.float32)
 
             comm_kl_np = np.zeros(bsz, dtype=np.float32)
             ally_kl_np = np.zeros(bsz, dtype=np.float32)
@@ -1057,6 +1063,8 @@ class WholeBrainNeuralEngineWrapper:
                 "proto_prior_bias": proto_biases_list[i],
                 "topdown_goal_mode": int(mode_np[i]),
                 "topdown_focus_xyz": focus_xyz,
+                "pred_opp_rel_xz": np.tanh(wpred8_inf_np[i, 3:5]).astype(np.float32),
+                "pred_opp_presence": float(1.0 / (1.0 + math.exp(-float(np.clip(wpred8_inf_np[i, 5], -15.0, 15.0))))),
                 "vis_slot_coords": sc_np[i].astype(np.float32),
                 "vis_slot_valence": sv_np[i].astype(np.float32),
                 "vis_pred_surprise": float(v_surp),
@@ -1157,7 +1165,165 @@ class WholeBrainNeuralEngineWrapper:
     def _clear_temporal_queues(self) -> None:
         self._nstep_queues.clear()
         self._slot_chunk4_win.clear()
+        self._long_horizon_queues.clear()
         self.chunk4_ring.clear()
+
+    def _compute_hindsight_horizon_slice(
+        self,
+        base_prop: np.ndarray,
+        base_comp: np.ndarray,
+        base_turf: float,
+        fut_prop: np.ndarray,
+        fut_comp: np.ndarray,
+        fut_turf: float,
+        disp_scale_m: float,
+    ) -> Tuple[np.ndarray, np.ndarray, float, float, float]:
+        """
+        Compute strictly 1st-person POMDP hindsight future targets between step `t` (`base_*`)
+        and future step `t+K` (`fut_*`), normalized into stage-size-invariant physical meters:
+          - `spatial8`: `[disp_x, disp_z, d_surfN, d_surfE, d_surfS, d_surfW, d_turf_tot, d_clr_mean]` in `[-1, +1]`
+          - `opp_rel_xz`: 1st-person observed future opponent position relative to `ego(t)` (`/ 14.0m`) in `[-1, +1]`
+          - `opp_present`: `1.0` if opponent observed at `t+K`, else `0.0`
+          - `obj_prog_delta`: `prop(t+K)[OBJ_PROG] - prop(t)[OBJ_PROG]`
+          - `turf_adv_score`: composite future turf spread advantage
+        """
+        ego_cur_x = float(self._world_min_np[0]) + float(base_prop[PROPRIO_IDX_POS_X]) * float(self._world_span_np[0])
+        ego_cur_z = float(self._world_min_np[2]) + float(base_prop[PROPRIO_IDX_POS_Z]) * float(self._world_span_np[2])
+        ego_fut_x = float(self._world_min_np[0]) + float(fut_prop[PROPRIO_IDX_POS_X]) * float(self._world_span_np[0])
+        ego_fut_z = float(self._world_min_np[2]) + float(fut_prop[PROPRIO_IDX_POS_Z]) * float(self._world_span_np[2])
+
+        dx_n = float(np.clip((ego_fut_x - ego_cur_x) / max(1.0, float(disp_scale_m)), -1.0, 1.0))
+        dz_n = float(np.clip((ego_fut_z - ego_cur_z) / max(1.0, float(disp_scale_m)), -1.0, 1.0))
+
+        cur_s4 = np.asarray(base_comp[MC_SURF_N : MC_SURF_W + 1], dtype=np.float32)
+        fut_s4 = np.asarray(fut_comp[MC_SURF_N : MC_SURF_W + 1], dtype=np.float32)
+        d_s4 = np.clip((fut_s4 - cur_s4) * 2.0, -1.0, 1.0)
+
+        d_turf_raw = float(fut_turf) - float(base_turf)
+        d_turf_n = float(np.clip(d_turf_raw * 5.0, -1.0, 1.0))
+
+        cur_clr = float(np.mean(base_comp[MC_CLR_N : MC_CLR_W + 1]))
+        fut_clr = float(np.mean(fut_comp[MC_CLR_N : MC_CLR_W + 1]))
+        d_clr_n = float(np.clip((fut_clr - cur_clr) * 2.0, -1.0, 1.0))
+
+        spatial8 = np.array(
+            [dx_n, dz_n, float(d_s4[0]), float(d_s4[1]), float(d_s4[2]), float(d_s4[3]), d_turf_n, d_clr_n],
+            dtype=np.float32,
+        )
+
+        opp_rel_xz = np.zeros(2, dtype=np.float32)
+        opp_present = 0.0
+        if float(fut_comp[MC_THR_VALID]) > 0.5:
+            thr_dist_m = float(np.clip(fut_comp[MC_THR_DIST], 0.0, 1.0)) * self._world_max_diag
+            opp_fut_x = ego_fut_x + float(fut_comp[MC_THR_DX]) * thr_dist_m
+            opp_fut_z = ego_fut_z + float(fut_comp[MC_THR_DZ]) * thr_dist_m
+            opp_rel_xz[0] = float(np.clip((opp_fut_x - ego_cur_x) / 14.0, -1.0, 1.0))
+            opp_rel_xz[1] = float(np.clip((opp_fut_z - ego_cur_z) / 14.0, -1.0, 1.0))
+            opp_present = 1.0
+
+        obj_delta = float(fut_prop[PROPRIO_IDX_OBJ_PROGRESS]) - float(base_prop[PROPRIO_IDX_OBJ_PROGRESS])
+        turf_adv = float(d_turf_raw + 0.35 * float(np.mean(fut_s4 - cur_s4)))
+        return spatial8, opp_rel_xz, opp_present, obj_delta, turf_adv
+
+    def _update_long_horizon_backfill(self, slot_id: int, committed_tr: Dict[str, Any]) -> None:
+        """
+        Zero-latency Hindsight Future Backfill (`v2.4.0`):
+          - Immediately seeds `committed_tr` with 1-step fallback future targets so short runs always have finite labels.
+          - As subsequent same-episode transitions arrive (`age == 5` ~ +0.67s, `age == 12` ~ +1.60s), backfills
+            exact multi-horizon spatial-turf, self-displacement, and 1st-person opponent trajectory targets in-place!
+        """
+        ep_id = int(committed_tr["episode_id"])
+        cur_prop = np.asarray(committed_tr["proprio"], dtype=np.float32)
+        cur_comp = np.asarray(committed_tr["mem_compass"], dtype=np.float32)
+        cur_turf = float(committed_tr.get("friendly_turf_ratio", float(np.mean(cur_comp[MC_SURF_N : MC_SURF_W + 1]))))
+        ns1 = committed_tr.get("next_state_1step", committed_tr.get("next_state"))
+        ns1_prop = np.asarray(ns1["proprio"], dtype=np.float32) if isinstance(ns1, dict) and "proprio" in ns1 else cur_prop
+        ns1_comp = np.asarray(ns1["mem_compass"], dtype=np.float32) if isinstance(ns1, dict) and "mem_compass" in ns1 else cur_comp
+        ns1_turf = float(ns1.get("friendly_turf_ratio", float(np.mean(ns1_comp[MC_SURF_N : MC_SURF_W + 1])))) if isinstance(ns1, dict) else cur_turf
+
+        # 1. Seed 1-step fallback targets on the newly committed transition
+        sp_m0, opp_m0, pres_m0, obj_d0, turf_a0 = self._compute_hindsight_horizon_slice(
+            cur_prop, cur_comp, cur_turf, ns1_prop, ns1_comp, ns1_turf, disp_scale_m=6.0
+        )
+        sp_l0, opp_l0, pres_l0, _, _ = self._compute_hindsight_horizon_slice(
+            cur_prop, cur_comp, cur_turf, ns1_prop, ns1_comp, ns1_turf, disp_scale_m=10.0
+        )
+        r1 = float(committed_tr.get("reward_1step", 0.0))
+        committed_tr["wm_sp16_tgt"] = np.concatenate([sp_m0, sp_l0], axis=0).astype(np.float32)
+        committed_tr["wm_opp_mid_xy"] = opp_m0
+        committed_tr["wm_opp_mid_pres"] = float(pres_m0)
+        committed_tr["wm_opp_long_xy"] = opp_l0
+        committed_tr["wm_opp_long_pres"] = float(pres_l0)
+        committed_tr["wm_long_obj_adv"] = float(1.0 / (1.0 + math.exp(-float(np.clip(18.0 * obj_d0 + 0.55 * r1, -6.0, 6.0)))))
+        committed_tr["wm_long_turf_adv"] = float(1.0 / (1.0 + math.exp(-float(np.clip(5.0 * turf_a0, -6.0, 6.0)))))
+        committed_tr["wm_mid_weight"] = 0.35
+        committed_tr["wm_long_weight"] = 0.25
+
+        # 2. Backfill older same-episode transitions waiting in per-slot hindsight queue
+        hq = self._long_horizon_queues.setdefault(int(slot_id), deque())
+
+        def _apply_backfill(entry: Dict[str, Any], age: int, f_prop: np.ndarray, f_comp: np.ndarray, f_turf: float, finalize_all: bool) -> None:
+            tr_old = entry["tr"]
+            b_prop = entry["prop"]
+            b_comp = entry["comp"]
+            b_turf = entry["turf"]
+            if (not entry["mid_done"]) and (age >= 5 or finalize_all):
+                sp_m, opp_m, pres_m, _, _ = self._compute_hindsight_horizon_slice(
+                    b_prop, b_comp, b_turf, f_prop, f_comp, f_turf, disp_scale_m=6.0
+                )
+                tr_old["wm_sp16_tgt"][0:8] = sp_m
+                tr_old["wm_opp_mid_xy"] = opp_m
+                tr_old["wm_opp_mid_pres"] = float(pres_m)
+                tr_old["wm_mid_weight"] = 1.0 if age >= 5 else float(np.clip(0.35 + 0.13 * age, 0.35, 0.95))
+                entry["mid_done"] = True
+            if age >= 12 or finalize_all:
+                sp_l, opp_l, pres_l, obj_dl, turf_al = self._compute_hindsight_horizon_slice(
+                    b_prop, b_comp, b_turf, f_prop, f_comp, f_turf, disp_scale_m=10.0
+                )
+                tr_old["wm_sp16_tgt"][8:16] = sp_l
+                tr_old["wm_opp_long_xy"] = opp_l
+                tr_old["wm_opp_long_pres"] = float(pres_l)
+                cum_r = float(entry["cum_rew"])
+                tr_old["wm_long_obj_adv"] = float(1.0 / (1.0 + math.exp(-float(np.clip(14.0 * obj_dl + 0.35 * cum_r, -6.0, 6.0)))))
+                tr_old["wm_long_turf_adv"] = float(1.0 / (1.0 + math.exp(-float(np.clip(5.0 * turf_al, -6.0, 6.0)))))
+                tr_old["wm_long_weight"] = 1.0 if age >= 12 else float(np.clip(0.25 + 0.06 * age, 0.25, 0.95))
+                entry["long_done"] = True
+
+        if hq and int(hq[-1]["ep_id"]) != ep_id:
+            # Episode boundary: finalize previous episode entries with their last known state and clear
+            hq.clear()
+
+        keep_next: List[Dict[str, Any]] = []
+        is_bound = bool(committed_tr.get("done_1step", False))
+        for entry in hq:
+            entry["age"] += 1
+            entry["cum_rew"] += r1
+            _apply_backfill(
+                entry,
+                int(entry["age"]),
+                ns1_prop if is_bound else cur_prop,
+                ns1_comp if is_bound else cur_comp,
+                ns1_turf if is_bound else cur_turf,
+                finalize_all=is_bound,
+            )
+            if not entry["long_done"]:
+                keep_next.append(entry)
+        hq.clear()
+        for e_k in keep_next[-12:]:
+            hq.append(e_k)
+
+        if not is_bound:
+            hq.append({
+                "ep_id": ep_id,
+                "tr": committed_tr,
+                "prop": cur_prop,
+                "comp": cur_comp,
+                "turf": cur_turf,
+                "age": 0,
+                "cum_rew": r1,
+                "mid_done": False,
+                "long_done": False,
+            })
 
     def _commit_nstep_front(self, slot_id: int, q: deque, force_terminal_boundary: bool = False) -> None:
         """
@@ -1238,6 +1404,7 @@ class WholeBrainNeuralEngineWrapper:
         if not math.isfinite(ssurp):
             ssurp = 0.0
         prio = max(0.15, abs(float(committed_tr["nstep_return"])) + 0.50 * wsurp + 0.45 * ssurp)
+        self._update_long_horizon_backfill(slot_id, committed_tr)
         self.replay.push(committed_tr, prio)
 
         # Build true per-slot consecutive 4-step trajectory chunks in O(1) (immune to multi-agent interleaving!)
@@ -1566,14 +1733,17 @@ class WholeBrainNeuralEngineWrapper:
             past_kept = strat_seq_t[:, :-1, :] * (1.0 - drop_hist)
             strat_in_seq = torch.cat([past_kept, strat_seq_t[:, -1:, :]], dim=1)
 
-        strat_emb_raw, mode_logits_raw, focus_off_raw = self.models["strat_tf"](strat_in_seq, meta_err9=meta_err9_t)
+        h_for_strat = 0.25 * h_post + 0.75 * h_post.detach()
+        strat_emb_raw, mode_logits_raw, focus_off_raw, wpred8_tr = self.models["strat_tf"](
+            strat_in_seq, meta_err9=meta_err9_t, rssm_h=h_for_strat, return_world_pred=True
+        )
         if use_protocortex_tr:
             _, d_strat64_tr, d_gwt128_tr, ally_emb_tr, memo_emb_tr = self.models["protolang"].receive_dual_packets(
                 ally_oh_t, val_ally_t, age_ally_t, memo_oh_t, val_memo_t, prop, comp
             )
             strat_emb = strat_emb_raw + d_strat64_tr
             mode_logits = self.models["strat_tf"].goal_mode_head(strat_emb)
-            focus_off_xz = self.models["strat_tf"].focus_offset_head(strat_emb) * 5.0
+            focus_off_xz = self.models["strat_tf"].compute_focus_with_opp_anticipation(strat_emb, wpred8_tr)
         else:
             d_gwt128_tr = torch.zeros_like(prev_gwt_t)
             ally_emb_tr = None
@@ -1691,7 +1861,7 @@ class WholeBrainNeuralEngineWrapper:
                 tail_h, tail_st, tail_act, nz_perc_n, nslot_ctx64_n, nprop_n, ncomp_n
             )
             n_meta_err9 = torch.cat([self_err_live, tail_ssurp.unsqueeze(-1)], dim=-1)
-            n_strat_emb, _, _ = self.models["strat_tf"](n_strat_seq, meta_err9=n_meta_err9)
+            n_strat_emb, _, _ = self.models["strat_tf"](n_strat_seq, meta_err9=n_meta_err9, rssm_h=nh_next_n)
             nkl_n = (np_post_n * (torch.log(np_post_n + 1e-7) - torch.log(np_prior_n + 1e-7))).sum(dim=(-1, -2)) / float(RSSM_STOCH_CATS)
             n_nov5 = torch.stack([
                 n_perr_16_1.mean(dim=(1, 2, 3)) * 2.4,
@@ -1903,6 +2073,76 @@ class WholeBrainNeuralEngineWrapper:
                 + 0.25 * F.relu(q_cf_exp[:, CAND_IDX_IDLE_OBSERVE] - q_chosen[exposed_mask].detach() + 0.6).mean()
             )
 
+        # 2b. v2.4.0 Multi-Horizon Spatial-Turf, Self-Displacement & Opponent Trajectory World Model Losses
+        #     (Trains rich representations in `rssm_h` & `strat_tf` via 1st-person hindsight futures without competing with TT-D3QN!)
+        sp16_tgt = self._t(
+            np.stack([
+                np.asarray(b["wm_sp16_tgt"], dtype=np.float32) if "wm_sp16_tgt" in b else np.zeros(16, dtype=np.float32)
+                for b in batch
+            ]),
+            torch.float32,
+        )
+        mid_w_t = self._t([float(b.get("wm_mid_weight", 0.35)) for b in batch], torch.float32)
+        long_w_t = self._t([float(b.get("wm_long_weight", 0.25)) for b in batch], torch.float32)
+        opp_mid_xy_tgt = self._t(
+            np.stack([
+                np.asarray(b["wm_opp_mid_xy"], dtype=np.float32) if "wm_opp_mid_xy" in b else np.zeros(2, dtype=np.float32)
+                for b in batch
+            ]),
+            torch.float32,
+        )
+        opp_mid_pres_tgt = self._t([float(b.get("wm_opp_mid_pres", 0.0)) for b in batch], torch.float32)
+        opp_long_xy_tgt = self._t(
+            np.stack([
+                np.asarray(b["wm_opp_long_xy"], dtype=np.float32) if "wm_opp_long_xy" in b else np.zeros(2, dtype=np.float32)
+                for b in batch
+            ]),
+            torch.float32,
+        )
+        opp_long_pres_tgt = self._t([float(b.get("wm_opp_long_pres", 0.0)) for b in batch], torch.float32)
+        long_obj_tgt = self._t([float(b.get("wm_long_obj_adv", 0.5)) for b in batch], torch.float32)
+        long_turf_tgt = self._t([float(b.get("wm_long_turf_adv", 0.5)) for b in batch], torch.float32)
+
+        pred_sp16 = self.models["rssm"].predict_spatial_turf_dynamics(h_post, post_st, chosen_cf.detach())
+        loss_sp_mid = (F.smooth_l1_loss(pred_sp16[:, 0:8], sp16_tgt[:, 0:8], beta=0.10, reduction="none").mean(dim=-1) * mid_w_t).mean()
+        loss_sp_long = (F.smooth_l1_loss(pred_sp16[:, 8:16], sp16_tgt[:, 8:16], beta=0.10, reduction="none").mean(dim=-1) * long_w_t).mean()
+
+        p_opp_mid_xy = torch.tanh(wpred8_tr[:, 0:2])
+        p_opp_mid_pr = torch.sigmoid(wpred8_tr[:, 2]).clamp(1e-4, 1.0 - 1e-4)
+        p_opp_long_xy = torch.tanh(wpred8_tr[:, 3:5])
+        p_opp_long_pr = torch.sigmoid(wpred8_tr[:, 5]).clamp(1e-4, 1.0 - 1e-4)
+        p_long_obj = torch.sigmoid(wpred8_tr[:, 6]).clamp(1e-4, 1.0 - 1e-4)
+        p_long_turf = torch.sigmoid(wpred8_tr[:, 7]).clamp(1e-4, 1.0 - 1e-4)
+
+        m_mid_vis = (opp_mid_pres_tgt > 0.5).to(z.dtype)
+        m_long_vis = (opp_long_pres_tgt > 0.5).to(z.dtype)
+        loss_opp_mid_xy = (
+            (F.smooth_l1_loss(p_opp_mid_xy, opp_mid_xy_tgt, beta=0.10, reduction="none").mean(dim=-1) * m_mid_vis * mid_w_t).sum()
+            / (m_mid_vis.sum() + 1.0)
+            + 2e-3 * (p_opp_mid_xy ** 2).mean()
+        )
+        loss_opp_long_xy = (
+            (F.smooth_l1_loss(p_opp_long_xy, opp_long_xy_tgt, beta=0.10, reduction="none").mean(dim=-1) * m_long_vis * long_w_t).sum()
+            / (m_long_vis.sum() + 1.0)
+            + 2e-3 * (p_opp_long_xy ** 2).mean()
+        )
+        loss_opp_pres = (
+            0.55 * (F.binary_cross_entropy(p_opp_mid_pr, opp_mid_pres_tgt, reduction="none") * mid_w_t).mean()
+            + 0.45 * (F.binary_cross_entropy(p_opp_long_pr, opp_long_pres_tgt, reduction="none") * long_w_t).mean()
+        )
+        loss_long_strat_adv = (
+            0.55 * (F.binary_cross_entropy(p_long_obj, long_obj_tgt, reduction="none") * long_w_t).mean()
+            + 0.45 * (F.binary_cross_entropy(p_long_turf, long_turf_tgt, reduction="none") * long_w_t).mean()
+        )
+        loss_world_long = 0.28 * (
+            0.70 * loss_sp_mid
+            + 0.70 * loss_sp_long
+            + 0.65 * loss_opp_mid_xy
+            + 0.65 * loss_opp_long_xy
+            + 0.35 * loss_opp_pres
+            + 0.30 * loss_long_strat_adv
+        )
+
         # 3. Depth Auto-Encoding, Amygdala Hazard, Predictive Visual Field & Spotlight, Strategic & Self Losses
         recon_d = self.models["foveal_enc"].decode_depth(z_perc)
         loss_vis = 0.25 * F.mse_loss(recon_d, fov[:, :, :, 0].clamp(0.0, 1.0)) + 0.40 * F.mse_loss(haz_pred, haz_tgt)
@@ -2001,14 +2241,24 @@ class WholeBrainNeuralEngineWrapper:
             -0.22 * (mode_tgt_probs * ws_sp4_logp).sum(dim=-1).mean()
             - 0.18 * (mode_tgt_probs * ws_gwt_logp).sum(dim=-1).mean()
         )
+        # v2.4.0 Anticipatory Gaze Target: when no enemy is currently visible, if hindsight shows an enemy emerged
+        # within +0.67s..+1.60s, train `focus_off_xz` (and `pred_focus_gate`) to anticipate that emergence direction!
+        fut_opp_any = (opp_mid_pres_tgt > 0.5) | (opp_long_pres_tgt > 0.5)
+        fut_opp_xy = torch.where(
+            (opp_mid_pres_tgt > 0.5).unsqueeze(-1),
+            opp_mid_xy_tgt,
+            opp_long_xy_tgt,
+        )
+        fut_opp_focus = torch.clamp(fut_opp_xy * 14.0, -5.0, 5.0)
+        base_focus_tgt = torch.where(
+            comp[:, MC_OBJ_VALID : MC_OBJ_VALID + 1] > 0.5,
+            4.0 * comp[:, MC_OBJ_DX : MC_OBJ_DZ + 1],
+            3.5 * comp[:, MC_FRONT_DX : MC_FRONT_DZ + 1],
+        )
         focus_tgt = torch.where(
             comp[:, MC_THR_VALID : MC_THR_VALID + 1] > 0.5,
             4.0 * comp[:, MC_THR_DX : MC_THR_DZ + 1],
-            torch.where(
-                comp[:, MC_OBJ_VALID : MC_OBJ_VALID + 1] > 0.5,
-                4.0 * comp[:, MC_OBJ_DX : MC_OBJ_DZ + 1],
-                3.5 * comp[:, MC_FRONT_DX : MC_FRONT_DZ + 1],
-            ),
+            torch.where(fut_opp_any.unsqueeze(-1), fut_opp_focus, base_focus_tgt),
         )
         loss_strat = (
             -(mode_tgt_probs * mode_log_probs).sum(dim=-1).mean()
@@ -2119,7 +2369,7 @@ class WholeBrainNeuralEngineWrapper:
             loss_l2sp = float(self.cfg.continual_anchor_l2) * reg
 
         total_loss = (
-            loss_td + loss_rssm + cf_loss + loss_vis + loss_speed + loss_slot
+            loss_td + loss_rssm + loss_world_long + cf_loss + loss_vis + loss_speed + loss_slot
             + loss_strat + loss_self + loss_dagger + loss_lang + loss_protolang + loss_l2sp
         )
 

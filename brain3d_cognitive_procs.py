@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 brain3d_cognitive_procs.py — Homeostasis, Information Geometry (`Phi_G` / Fisher-Rao),
-System1Reflex (P4), ConsciousGWT (P5), LanguageCortex (P6) & TelemetryConsole (P7) [v2.3.4]
+System1Reflex (P4), ConsciousGWT (P5), LanguageCortex (P6) & TelemetryConsole (P7) [v2.4.0]
 ===========================================================================================
 Barrier 1 Guarantee: Strictly Zero-PyTorch (`"torch" not in sys.modules`).
 License: GNU General Public License v3.0 (GPL-3.0)
@@ -1077,6 +1077,7 @@ def run_conscious_gwt_3d_process(
                         "mec_grid_code": sp_rec["mec_grid_code"].copy(),
                         "hd_ring_code": sp_rec["hd_ring_code"].copy(),
                         "cand_feats32": gwt_out["cand_feats32"].copy(),
+                        "friendly_turf_ratio": float(sp_rec["friendly_turf_ratio"]),
                     }
                     tr_res = rpc.call("record_transition", pending_tr, timeout=2.0)
                     transitions_seen += 1
@@ -1112,6 +1113,7 @@ def run_conscious_gwt_3d_process(
                     "proto_embed": gwt_out["proto_embed"].copy(),
                     "world_surprise": float(gwt_out["world_surprise"]),
                     "self_surprise": float(gwt_out["self_surprise"]),
+                    "friendly_turf_ratio": float(sp_rec["friendly_turf_ratio"]),
                     "beta_teacher": float(beta_t),
                 }
                 if beta_t > 0.02:

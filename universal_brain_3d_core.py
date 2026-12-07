@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-universal_brain_3d_core.py — Domain-Agnostic 3D Functionalist Cognitive Engine (v2.3.4)
+universal_brain_3d_core.py — Domain-Agnostic 3D Functionalist Cognitive Engine (v2.4.0)
 =======================================================================================
 Closed-Loop Asynchronous Whole-Brain Architecture for Partially Observable 3D Environments
 (`InkBlitz 3D` Paint-Territory & BlitzCore Escort Arena / Built-in Headless 3D Tactical Arena).
@@ -466,6 +466,7 @@ def _gpu_isolated_stage5_and_6_worker(tmp_dir: str, out_q: mp.Queue) -> None:
             "proto_embed": res_step["proto_embed"],
             "world_surprise": float(res_step["world_surprise"]),
             "self_surprise": float(res_step["self_surprise"]),
+            "friendly_turf_ratio": float(0.10 + 0.03 * step_i),
             "ally_ref_targets": (step_i % 4, (step_i + 1) % 4, step_i % 5),
             "next_state": {
                 "fovea_patch": req_step["fovea_patch"],
@@ -475,6 +476,7 @@ def _gpu_isolated_stage5_and_6_worker(tmp_dir: str, out_q: mp.Queue) -> None:
                 "mec_grid_code": req_step["mec_grid_code"],
                 "hd_ring_code": req_step["hd_ring_code"],
                 "cand_feats32": res_step["cand_feats32"],
+                "friendly_turf_ratio": float(0.13 + 0.03 * step_i),
             },
         })
 
@@ -595,6 +597,99 @@ def _gpu_isolated_stage5_and_6_worker(tmp_dir: str, out_q: mp.Queue) -> None:
         strat_tf_order_diff = float((stf_out1 - stf_out2).abs().max().item())
     strat_tf_is_toplevel = "<locals>" not in type(engine.models["strat_tf"]).__qualname__
 
+    # 4.6 v2.4.0 Multi-Horizon Hindsight Future Backfill & Zero-Gate Legacy Checkpoint Compatibility Audit
+    engine.replay.clear()
+    engine._clear_temporal_queues()
+    for step_h in range(16):
+        p_h = prop.copy()
+        p_h[PROPRIO_IDX_POS_X] = float(np.clip(0.30 + 0.02 * step_h, 0.05, 0.95))
+        p_h[PROPRIO_IDX_POS_Z] = float(np.clip(0.20 + 0.03 * step_h, 0.05, 0.95))
+        p_h[PROPRIO_IDX_OBJ_PROGRESS] = float(np.clip(0.40 + 0.02 * step_h, 0.0, 1.0))
+        mc_h = mc.copy()
+        mc_h[MC_SURF_N : MC_SURF_W + 1] = float(np.clip(0.20 + 0.03 * step_h, 0.0, 1.0))
+        if step_h >= 5:
+            mc_h[MC_THR_DX] = 0.0
+            mc_h[MC_THR_DZ] = 1.0
+            mc_h[MC_THR_DIST] = 0.15
+            mc_h[MC_THR_VALID] = 1.0
+        else:
+            mc_h[MC_THR_VALID] = 0.0
+        engine.record_transition_and_maybe_train({
+            "slot_id": 31,
+            "episode_id": 777,
+            "reward": 0.4,
+            "hazard": 0.1,
+            "next_hazard": 0.1,
+            "obj_adv_delta": 0.02,
+            "done": bool(step_h == 15),
+            "respawn": False,
+            "enable_learning": False,
+            "fovea_patch": np.zeros((FOVEA_H, FOVEA_W, FOVEA_C), dtype=np.float32),
+            "ventral_patch": np.zeros((FOVEA_H, FOVEA_W, VENTRAL_C), dtype=np.float32),
+            "proprio": p_h,
+            "mem_compass": mc_h,
+            "mec_grid_code": np.zeros(MEC_GRID_DIM, dtype=np.float32),
+            "hd_ring_code": np.zeros(HD_RING_DIM, dtype=np.float32),
+            "gwt_workspace": res_off["gwt_workspace"],
+            "rssm_h": res_off["rssm_h"],
+            "cand_feats32": res_off["cand_feats32"],
+            "chosen_cand_feat32": res_off["cand_feats32"][0],
+            "chosen_idx": 0,
+            "chosen_verb": 1,
+            "proto_sym_id": 0,
+            "proto_embed": res_off["proto_embed"],
+            "world_surprise": 0.1,
+            "self_surprise": 0.05,
+            "friendly_turf_ratio": float(0.10 + 0.025 * step_h),
+            "next_state": {
+                "fovea_patch": np.zeros((FOVEA_H, FOVEA_W, FOVEA_C), dtype=np.float32),
+                "ventral_patch": np.zeros((FOVEA_H, FOVEA_W, VENTRAL_C), dtype=np.float32),
+                "proprio": p_h,
+                "mem_compass": mc_h,
+                "mec_grid_code": np.zeros(MEC_GRID_DIM, dtype=np.float32),
+                "hd_ring_code": np.zeros(HD_RING_DIM, dtype=np.float32),
+                "cand_feats32": res_off["cand_feats32"],
+                "friendly_turf_ratio": float(0.125 + 0.025 * step_h),
+            },
+        })
+    tr_h0 = engine.replay[0]
+    assert float(tr_h0["wm_mid_weight"]) >= 0.99 and float(tr_h0["wm_long_weight"]) >= 0.99, (
+        f"Expected full mid/long hindsight backfill weights (1.0), got mid={tr_h0['wm_mid_weight']}, long={tr_h0['wm_long_weight']}"
+    )
+    assert float(tr_h0["wm_sp16_tgt"][1]) > 0.45 and float(tr_h0["wm_sp16_tgt"][14]) > 0.50, (
+        f"Expected positive hindsight displacement & turf spread targets, got sp16={tr_h0['wm_sp16_tgt']}"
+    )
+    assert float(tr_h0["wm_opp_mid_pres"]) > 0.5 and float(tr_h0["wm_opp_long_xy"][1]) > 0.45, (
+        f"Expected hindsight future opponent presence & forward Z relative target, got mid_p={tr_h0['wm_opp_mid_pres']}, long_xy={tr_h0['wm_opp_long_xy']}"
+    )
+    # Restore 16-item replay after backfill check so downstream rollback tests keep identical batch size
+    engine.replay.clear()
+    for step_i in range(16):
+        engine.replay.push(dict(tr_s10, reward_1step=1.0, rssm_rew_target=1.0, nstep_return=2.5, nstep_gamma=0.88, nstep_done=False), 0.5 + 0.1 * step_i)
+
+    # Verify v2.3.x legacy checkpoint compatibility: zeroed gates must yield EXACT 0.000000 perturbation on `strat_tf`
+    with engine.torch.no_grad():
+        stf_m = engine.models["strat_tf"]
+        g_ps_bak = stf_m.pred_strat_gate.data.clone()
+        g_pf_bak = stf_m.pred_focus_gate.data.clone()
+        stf_m.pred_strat_gate.data.zero_()
+        stf_m.pred_focus_gate.data.zero_()
+        h_dummy = engine.torch.randn((1, RSSM_DETER_DIM), device=engine.device)
+        e_no_h, ml_no_h, fo_no_h = stf_m(seq_test)
+        e_with_h, ml_with_h, fo_with_h, wp8_chk = stf_m(seq_test, rssm_h=h_dummy, return_world_pred=True)
+        v24_zero_gate_diff = float(
+            max(
+                (e_with_h - e_no_h).abs().max().item(),
+                (ml_with_h - ml_no_h).abs().max().item(),
+                (fo_with_h - fo_no_h).abs().max().item(),
+            )
+        )
+        assert v24_zero_gate_diff < 1e-6 and tuple(wp8_chk.shape) == (1, 8), (
+            f"v2.4.0 zero-gate compatibility broken: max_diff={v24_zero_gate_diff}"
+        )
+        stf_m.pred_strat_gate.data.copy_(g_ps_bak)
+        stf_m.pred_focus_gate.data.copy_(g_pf_bak)
+
     # 5. Contrastive InfoNCE + Foreground-Slot MIL-InfoNCE Non-Collapse Audit (`concept_grounder` + `broca.encode_tokens`)
     torch_m = engine.torch
     F_m = engine.F
@@ -697,7 +792,7 @@ def run_full_self_verification() -> bool:
     Execute all 7 automated verification stages with zero residual test files (`TemporaryDirectory`).
     """
     print("=" * 78)
-    print("  Universal Brain 3D v2.3.4 — 7-Stage End-to-End Verification Suite")
+    print("  Universal Brain 3D v2.4.0 — 7-Stage End-to-End Verification Suite")
     print("=" * 78)
 
     # --- STAGE 1: Wire Framing (`UB3D` v1/v2, `UBMC`, `UBNT`, `UBNC`, `UBND`) & SeqLock CRC32 ---
@@ -884,7 +979,173 @@ def run_full_self_verification() -> bool:
     fake_ep4_back_to_stage1["stage_id"] = 1
     hippo.step(fake_ep4_back_to_stage1, 1.0 / 60.0, respawn_atom=1)
     assert hippo.carried_over_this_episode is True and 11 in hippo.landmark_anchors, "Failed to recall Stage 1 schema from LRU bank!"
-    print("[PASS] Stage 3: 4-Layer Turf Map, Respawn Continuity, Stage-Keyed Hippocampal Schema Bank, Landmark-Only SLAM & Lead-Aim Verified.")
+
+    # --- v2.4.0 MLS-Hippocampus 3D Overpass/Bridge, Vertical-Band Wall, Directed 3D A*, 3D LOF & C++/Python Parity ---
+    import brain3d_spatial_timing as _bst_mod
+
+    fmap_br = MultiLayerCognitiveFieldMap3D(
+        world_min=np.array([-12.0, 0.0, -16.0], dtype=np.float32),
+        world_max=np.array([12.0, 6.0, 16.0], dtype=np.float32),
+        grid_n=48,
+    )
+    # 1. Populate full ground floor (Layer 0, y=0.0m, enemy ink on underpass cells)
+    fmap_br.occ_layers[0, :, :] = MultiLayerCognitiveFieldMap3D.FREE
+    fmap_br.elev_layers[0, :, :] = 0.0
+    fmap_br.surface_layers[0, 20:27, 16:33] = -0.85  # Enemy ink under the bridge
+
+    # 2. Populate elevated bridge deck (Layer 1, y=2.6m, friendly ink) directly ABOVE underpass (same x,z!)
+    fmap_br.occ_layers[1, 20:27, 16:33] = MultiLayerCognitiveFieldMap3D.FREE
+    fmap_br.elev_layers[1, 20:27, 16:33] = 2.60
+    fmap_br.surface_layers[1, 20:27, 16:33] = 0.90  # Friendly ink on bridge top
+
+    # 3. Build West access ramp (`ix=11..15, iz=22..24`) stepping 0.50m per cell up from 0.0m to 2.5m
+    for r_step, r_ix in enumerate(range(11, 16)):
+        fmap_br.occ_layers[1, 22:25, r_ix] = MultiLayerCognitiveFieldMap3D.FREE
+        fmap_br.elev_layers[1, 22:25, r_ix] = 0.50 * float(r_step + 1)
+        fmap_br.surface_layers[1, 22:25, r_ix] = 0.40
+
+    assert fmap_br.has_multilayer_structure is True, "MLS bridge deck failed to register as multi-layer structure!"
+    assert float(fmap_br.surface_layers[0, 23, 24]) < -0.50 and float(fmap_br.surface_layers[1, 23, 24]) > 0.50, (
+        "Underpass and bridge-deck ink layers collided!"
+    )
+
+    # 4. Headroom check: 2.6m bridge passable underneath vs. 1.1m low overhang blocked
+    assert fmap_br.has_headroom_at(0, 23, 24) is True, "2.6m bridge falsely rejected as insufficient headroom!"
+    fmap_br.occ_layers[1, 10, 10] = MultiLayerCognitiveFieldMap3D.FREE
+    fmap_br.elev_layers[1, 10, 10] = 1.10
+    assert fmap_br.has_headroom_at(0, 10, 10) is False, "1.1m low overhang falsely allowed underpass!"
+    fmap_br.occ_layers[1, 10, 10] = MultiLayerCognitiveFieldMap3D.UNKNOWN
+
+    # 5. Vertical-band wall assimilation: bridge railing wall hits at y=3.1m MUST wall Layer 1 ONLY (underpass stays FREE!)
+    rail_iz, rail_ix = 23, 28
+    rail_xz = fmap_br.cell_to_world_xz(rail_iz, rail_ix)
+    cam_pos_br = np.array([float(rail_xz[0]), 3.10, float(rail_xz[1]) - 2.0], dtype=np.float32)
+    fov_rail = np.zeros((FOVEA_H, FOVEA_W, FOVEA_C), dtype=np.float32)
+    # Center pixels look straight +Z (`yaw=0, pitch=0`) at distance 2.0m (`norm_d = 1 - 2/18 = 0.8889`), vertical wall (`ny=0.0, sal=0.45`)
+    fov_rail[6:10, 6:10, 0] = 1.0 - (2.0 / 18.0)
+    fov_rail[6:10, 6:10, 2] = 0.0
+    fov_rail[6:10, 6:10, 3] = 0.45
+    for _ in range(3):
+        fmap_br.integrate_first_person_frame(
+            believed_pos=cam_pos_br,
+            gaze_ypd=np.array([0.0, 0.0, 4.0], dtype=np.float32),
+            fovea_patch=fov_rail,
+            proprio=np.zeros(PROPRIO_DIM, dtype=np.float32),
+            fovea_half_angle_deg=35.0,
+            max_range_m=18.0,
+            dt=1.0 / 60.0,
+        )
+    assert int(fmap_br.occ_layers[1, rail_iz, rail_ix]) == MultiLayerCognitiveFieldMap3D.WALL, (
+        "Bridge railing wall failed to mark upper bridge layer WALL!"
+    )
+    assert int(fmap_br.occ_layers[0, rail_iz, rail_ix]) == MultiLayerCognitiveFieldMap3D.FREE, (
+        "Bridge railing wall leaked downward and blocked the ground underpass!"
+    )
+    # Restore rail cell to FREE for clean A* benchmark below
+    fmap_br.occ_layers[1, rail_iz, rail_ix] = MultiLayerCognitiveFieldMap3D.FREE
+    fmap_br.wall_layers[1, rail_iz, rail_ix] = 0.0
+
+    # 6. Directed 3D A* (Underpass -> Bridge Top via West Ramp, One-Way Drop-Down, & Cliff Rejection)
+    under_xz = fmap_br.cell_to_world_xz(23, 24)
+    br_goal_xz = fmap_br.cell_to_world_xz(23, 26)
+    south_gnd_xz = fmap_br.cell_to_world_xz(16, 24)
+    start_under_xyz = np.array([float(under_xz[0]), 0.0, float(under_xz[1])], dtype=np.float32)
+    goal_bridge_xyz = np.array([float(br_goal_xz[0]), 2.60, float(br_goal_xz[1])], dtype=np.float32)
+    start_bridge_xyz = np.array([float(under_xz[0]), 2.60, float(under_xz[1])], dtype=np.float32)
+    goal_south_xyz = np.array([float(south_gnd_xz[0]), 0.0, float(south_gnd_xz[1])], dtype=np.float32)
+
+    fmap_br._route_cache.clear()
+    u_climb_cpp, nr_climb_cpp, ok_climb_cpp, wpy_climb_cpp = fmap_br.find_tactical_next_step_3d(
+        start_under_xyz, goal_bridge_xyz, enforce_goal_y=True
+    )
+    assert ok_climb_cpp and float(u_climb_cpp[0]) < -0.35, (
+        f"3D A* failed to route WEST toward ramp from underpass to bridge top (got dir={u_climb_cpp})"
+    )
+
+    fmap_br._route_cache.clear()
+    u_drop_cpp, nr_drop_cpp, ok_drop_cpp, wpy_drop_cpp = fmap_br.find_tactical_next_step_3d(
+        start_bridge_xyz, goal_south_xyz, enforce_goal_y=True
+    )
+    assert ok_drop_cpp and float(u_drop_cpp[1]) < -0.50, (
+        f"3D A* failed to take one-way SOUTH drop-down from bridge to ground (got dir={u_drop_cpp})"
+    )
+
+    # 7. C++ DLL vs Pure-Python MLS Differential Parity Check!
+    saved_native_lib = _bst_mod._NATIVE_LIB
+    try:
+        assert saved_native_lib is not None and hasattr(saved_native_lib, "ub3d_astar_tactical_step_mls"), (
+            "Expected C++ native MLS kernels in fast_brain3d_kernels.dll!"
+        )
+        clr_cpp, surf_cpp = fmap_br.directional_clearance_and_surface(under_xz, ego_y=0.0)
+        fmap_br._committed_frontier_cell = None
+        fmap_br._committed_frontier_ticks = 0
+        fmap_br._route_cache.clear()
+        fr_cpp, fr_nd_cpp, _ = fmap_br.find_best_frontier_or_turf_target(under_xz, ego_y=0.0)
+
+        _bst_mod._NATIVE_LIB = None
+        fmap_br._route_cache.clear()
+        u_climb_py, nr_climb_py, _, wpy_climb_py = fmap_br.find_tactical_next_step_3d(
+            start_under_xyz, goal_bridge_xyz, enforce_goal_y=True
+        )
+        fmap_br._route_cache.clear()
+        u_drop_py, nr_drop_py, _, wpy_drop_py = fmap_br.find_tactical_next_step_3d(
+            start_bridge_xyz, goal_south_xyz, enforce_goal_y=True
+        )
+        clr_py, surf_py = fmap_br.directional_clearance_and_surface(under_xz, ego_y=0.0)
+        fmap_br._committed_frontier_cell = None
+        fmap_br._committed_frontier_ticks = 0
+        fmap_br._route_cache.clear()
+        fr_py, fr_nd_py, _ = fmap_br.find_best_frontier_or_turf_target(under_xz, ego_y=0.0)
+
+        assert float(np.linalg.norm(u_climb_cpp - u_climb_py)) < 1e-3 and abs(wpy_climb_cpp - wpy_climb_py) < 1e-2, (
+            f"C++/Py MLS A* climb parity mismatch: cpp={u_climb_cpp}/{wpy_climb_cpp} vs py={u_climb_py}/{wpy_climb_py}"
+        )
+        assert float(np.linalg.norm(u_drop_cpp - u_drop_py)) < 1e-3 and abs(wpy_drop_cpp - wpy_drop_py) < 1e-2, (
+            f"C++/Py MLS A* drop parity mismatch: cpp={u_drop_cpp}/{wpy_drop_cpp} vs py={u_drop_py}/{wpy_drop_py}"
+        )
+        assert float(np.max(np.abs(clr_cpp - clr_py))) < 1e-4 and float(np.max(np.abs(surf_cpp - surf_py))) < 1e-4, (
+            f"C++/Py MLS directional clearance parity mismatch: cpp={clr_cpp} vs py={clr_py}"
+        )
+        assert float(np.linalg.norm(fr_cpp - fr_py)) < 1e-3 and abs(fr_nd_cpp - fr_nd_py) < 1e-3, (
+            f"C++/Py MLS frontier parity mismatch: cpp={fr_cpp}/{fr_nd_cpp} vs py={fr_py}/{fr_nd_py}"
+        )
+    finally:
+        _bst_mod._NATIVE_LIB = saved_native_lib
+
+    # 8. 3D Line-of-Fire: bridge deck slab MUST block underpass -> bridge-top ray, while underpass -> underpass is clear
+    assert fmap_br.has_clear_line_of_fire_3d(start_under_xyz, goal_bridge_xyz, target_clearance_m=0.50) is False, (
+        "3D LOF falsely shot through solid bridge deck slab!"
+    )
+    assert fmap_br.has_clear_line_of_fire_3d(
+        np.array([float(under_xz[0]), 0.0, float(under_xz[1]) - 3.0], dtype=np.float32),
+        np.array([float(under_xz[0]), 0.0, float(under_xz[1]) + 3.0], dtype=np.float32),
+        target_clearance_m=0.50,
+    ) is True, "3D LOF falsely blocked unobstructed underpass sightline!"
+
+    # 9. Cliff rejection when ramp is removed: ground cannot teleport vertically up +2.6m onto isolated bridge
+    fmap_br.occ_layers[1, 22:25, 11:16] = MultiLayerCognitiveFieldMap3D.UNKNOWN
+    fmap_br._route_cache.clear()
+    _, _, _, wpy_cliff = fmap_br.find_tactical_next_step_3d(
+        np.array([float(under_xz[0]), 0.0, float(south_gnd_xz[1])], dtype=np.float32),
+        goal_bridge_xyz,
+        enforce_goal_y=True,
+    )
+    assert abs(wpy_cliff - 0.0) < 0.25, f"3D A* illegally teleported vertically up a 2.6m cliff (wp_y={wpy_cliff:.2f})!"
+
+    # 10. 3-Layer Structural Schema Archive & Restore: preserves Layer 1 bridge deck while wiping dynamic ink!
+    br_schema = fmap_br.export_structural_schema()
+    fmap_br2 = MultiLayerCognitiveFieldMap3D(
+        world_min=np.array([-12.0, 0.0, -16.0], dtype=np.float32),
+        world_max=np.array([12.0, 6.0, 16.0], dtype=np.float32),
+        grid_n=48,
+    )
+    fmap_br2.restore_structural_schema_for_new_episode(br_schema, np.array([0.0, 0.0, -10.0], dtype=np.float32))
+    assert int(fmap_br2.occ_layers[1, 23, 24]) == MultiLayerCognitiveFieldMap3D.FREE and abs(float(fmap_br2.elev_layers[1, 23, 24]) - 2.60) < 0.05, (
+        "3-Layer schema carryover lost Layer 1 bridge deck geometry!"
+    )
+    assert abs(float(fmap_br2.surface_layers[1, 23, 24])) < 1e-5, "3-Layer schema carryover leaked old bridge ink!"
+
+    print("[PASS] Stage 3: 3D MLS-Hippocampus (L=3 Overpass/Underpass, Vertical-Band Walls, Directed 3D A*, 3D LOF, C++/Py Parity), Respawn Continuity, Schema Bank & Lead-Aim Verified.")
 
     # --- STAGE 4, 5 & 6 inside TemporaryDirectory (Zero residual files!) ---
     with tempfile.TemporaryDirectory() as tmp_d:
@@ -1468,7 +1729,7 @@ def run_world_model_verification(load_weights_path: str = "", seed: int = 2026) 
 
 
 def build_cli_arg_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(description="Universal Brain 3D v2.3.4 — Domain-Agnostic 3D Cognitive Engine")
+    ap = argparse.ArgumentParser(description="Universal Brain 3D v2.4.0 — Domain-Agnostic 3D Cognitive Engine")
     ap.add_argument("--mode", type=str, default="verify_all", choices=["verify_all", "verify_world_model", "play", "train"])
     ap.add_argument("--env", type=str, default="builtin_3d", choices=["builtin_3d", "unity_tcp"])
     ap.add_argument("--task-profile", type=str, default="turf_objective", choices=list(get_task_profile("universal_tactical") and ["universal_tactical", "turf_objective"]))

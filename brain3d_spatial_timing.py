@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 brain3d_spatial_timing.py — 4-Layer Allocentric Field Map, Landmark EKF-SLAM,
-Ballistic Cerebellum, Authoritative 8-Candidate Proposal & Basal Ganglia Gate (P3, v2.3.4)
+Ballistic Cerebellum, Authoritative 8-Candidate Proposal & Basal Ganglia Gate (P3, v2.4.0)
 ==========================================================================================
 Barrier 1 Guarantee: Strictly Zero-PyTorch (`"torch" not in sys.modules`).
 License: GNU General Public License v3.0 (GPL-3.0)
@@ -46,19 +46,33 @@ except Exception:
 # ==============================================================================
 class MultiLayerCognitiveFieldMap3D:
     """
-    48x48 4-Layer Allocentric Cognitive Field Map built strictly from 1st-person experience
-    (plus optional low-rate HUD tactical overview sync when enabled by game rules):
-      - Layer 0 (`occ_state` / `wall_score`): Traversable floor (`1`) vs. structural obstacle (`2`) vs. unknown (`0`).
-      - Layer 1 (`surface_map`)             : Dynamic surface/turf control in `[-1.0 .. +1.0]`
-                                              (`-1.0` Enemy Turf, `0.0` Neutral/Uncertain, `+1.0` Friendly Turf),
-                                              with exponential epistemic staleness decay when unobserved!
-      - Layer 2 (`elev_map`)                : Relative local 3D surface/ledge height in `[-4.0m .. +4.0m]`.
-      - Layer 3 (`visit_freshness`)         : Observation freshness in `[0.0 .. 1.0]` driving frontier exploration.
+    True 3D Multi-Level Surface (MLS) Cognitive Field Map (`MLS-Hippocampus 3D`, v2.4.0):
+    48x48 x L=3 Dynamic Floating Surface Layers built strictly from 1st-person experience
+    (supports underpasses, multi-level bridges, ramps, one-way drop-downs, and 3D line-of-fire!):
+      - Layer Axis `l in [0 .. MAX_SURFACE_LAYERS-1]` dynamically clusters distinct walkable heights
+        separated by `> LAYER_MERGE_TOL_M` (1.15m), e.g. `l=0` ground (`0.0m`), `l=1` bridge (`2.6m`),
+        `l=2` sky-deck (`4.8m`), with 100% independent `occ`, `wall_score`, `elev`, `surface`,
+        `visit_freshness`, `dwell`, and `hazard_scar` per surface layer!
+      - Vertical-Band Wall Assimilation (`[elev - 0.25m, elev + 1.55m]`): bridge railings block ONLY
+        the upper deck layer without walling off the underpass below!
+      - Headroom Clearance Check (`>= 1.65m`): verifies passable underpasses vs. low overhangs.
+      - Directed 3D-Layer A* (`(l, z, x)`): bidirectional ramp traversal (`|dh| <= 0.62m`) +
+        one-way drop-down edges (`-3.80m <= dh < -0.62m`), accelerated via C++ native DLL!
+      - Zero-copy 2D property views (`occ_state`, `surface_map`, `elev_map`, `visit_freshness`)
+        expose Layer 0 for 100% backward compatibility on single-level stages (Stages 1..3).
     """
 
     UNKNOWN = 0
     FREE = 1
     WALL = 2
+
+    MAX_SURFACE_LAYERS = 3
+    LAYER_MERGE_TOL_M = 1.15
+    UNDERPASS_MIN_HEADROOM_M = 1.65
+    WALL_BAND_BELOW_M = 0.25
+    WALL_BAND_ABOVE_M = 1.55
+    MAX_STEP_UP_M = 0.62
+    MAX_DROP_DOWN_M = 3.80
 
     def __init__(
         self,
@@ -71,51 +85,153 @@ class MultiLayerCognitiveFieldMap3D:
         self.wmax = np.asarray(world_max, dtype=np.float32).copy()
         self.span = np.maximum(1.0, self.wmax - self.wmin)
         self.grid_n = int(min(FIELD_MAP_MAX_N, max(16, grid_n)))
+        self.num_layers = int(self.MAX_SURFACE_LAYERS)
         self.cell_w = float(self.span[0]) / float(self.grid_n)
         self.cell_d = float(self.span[2]) / float(self.grid_n)
         self.surface_decay_per_sec = float(max(0.0, surface_decay_per_sec))
 
-        self.occ_state = np.zeros((self.grid_n, self.grid_n), dtype=np.uint8)
-        self.wall_score = np.zeros((self.grid_n, self.grid_n), dtype=np.float32)
-        self.surface_map = np.zeros((self.grid_n, self.grid_n), dtype=np.float32)
-        self.surface_obs_age = np.full((self.grid_n, self.grid_n), 99.0, dtype=np.float32)
-        self.elev_map = np.zeros((self.grid_n, self.grid_n), dtype=np.float32)
-        self.visit_freshness = np.zeros((self.grid_n, self.grid_n), dtype=np.float32)
-        self.dwell_saturation = np.zeros((self.grid_n, self.grid_n), dtype=np.float32)
-        self.strategic_hazard_scar = np.zeros((self.grid_n, self.grid_n), dtype=np.float32)
-        self._hazard_scar_tail = np.zeros((self.grid_n, self.grid_n), dtype=np.float32)
+        shape3 = (self.num_layers, self.grid_n, self.grid_n)
+        self.occ_layers = np.zeros(shape3, dtype=np.uint8)
+        self.wall_layers = np.zeros(shape3, dtype=np.float32)
+        self.surface_layers = np.zeros(shape3, dtype=np.float32)
+        self.surface_age_layers = np.full(shape3, 99.0, dtype=np.float32)
+        self.elev_layers = np.zeros(shape3, dtype=np.float32)
+        self.visit_layers = np.zeros(shape3, dtype=np.float32)
+        self.dwell_layers = np.zeros(shape3, dtype=np.float32)
+        self.scar_layers = np.zeros(shape3, dtype=np.float32)
+        self._scar_tail_layers = np.zeros(shape3, dtype=np.float32)
+
         self.frac_memory_alpha: float = 0.52
         self.strategic_lane_weights: Tuple[float, float, float] = (1.0, 1.0, 1.0)
         self._strategic_lane_mult_grid = np.ones((self.grid_n, self.grid_n), dtype=np.float32)
-        self._committed_frontier_cell: Optional[Tuple[int, int]] = None
+        self._committed_frontier_cell: Optional[Tuple[int, int, int]] = None  # (layer, iz, ix)
         self._committed_frontier_ticks: int = 0
         self._committed_flank_side: int = 0
         self._committed_flank_ticks: int = 0
         self._map_step_counter: int = 0
-        self._route_cache: Dict[Tuple[int, int, int, int, int, int], Tuple[int, Optional[np.ndarray], float]] = {}
+        self._route_cache: Dict[Tuple[Any, ...], Tuple[int, Optional[np.ndarray], float, float]] = {}
         self._zz_grid, self._xx_grid = np.indices((self.grid_n, self.grid_n), dtype=np.float32)
         self._col_world_x = (float(self.wmin[0]) + (np.arange(self.grid_n, dtype=np.float32) + 0.5) * self.cell_w)
+        self._last_ego_rel_y: float = 0.0
+        self.last_nav_wp_y: float = float(self.wmin[1])
+        self.last_obj_wp_y: float = float(self.wmin[1])
+        self.last_front_wp_y: float = float(self.wmin[1])
 
         # Precomputed ray tangent grid for fast vectorized 16x16 frustum projection
         self._cached_tan_deg = -1.0
         self._uu: Optional[np.ndarray] = None
         self._vv: Optional[np.ndarray] = None
 
+    # Backward-compatible Layer-0 zero-copy 2D property views (never detach on re-assignment!)
+    @property
+    def occ_state(self) -> np.ndarray:
+        return self.occ_layers[0]
+
+    @property
+    def wall_score(self) -> np.ndarray:
+        return self.wall_layers[0]
+
+    @property
+    def surface_map(self) -> np.ndarray:
+        return self.surface_layers[0]
+
+    @property
+    def surface_obs_age(self) -> np.ndarray:
+        return self.surface_age_layers[0]
+
+    @property
+    def elev_map(self) -> np.ndarray:
+        return self.elev_layers[0]
+
+    @property
+    def visit_freshness(self) -> np.ndarray:
+        return self.visit_layers[0]
+
+    @property
+    def dwell_saturation(self) -> np.ndarray:
+        return self.dwell_layers[0]
+
+    @property
+    def strategic_hazard_scar(self) -> np.ndarray:
+        return self.scar_layers[0]
+
+    @property
+    def has_multilayer_structure(self) -> bool:
+        return bool(np.any(self.occ_layers[1:] != self.UNKNOWN))
+
+    def _to_rel_y(self, world_y: Optional[float]) -> float:
+        if world_y is None:
+            return float(self._last_ego_rel_y)
+        return float(np.clip(float(world_y) - float(self.wmin[1]), -4.0, 8.0))
+
+    def resolve_layer_for_height(self, iz: int, ix: int, rel_y: float, allow_unknown: bool = False) -> int:
+        """Select the existing surface layer at `(iz, ix)` closest to `rel_y` (or 0 if none)."""
+        best_l = -1
+        best_diff = 1e9
+        for l_idx in range(self.num_layers):
+            occ = int(self.occ_layers[l_idx, iz, ix])
+            if (not allow_unknown) and occ == self.UNKNOWN:
+                continue
+            d = abs(float(self.elev_layers[l_idx, iz, ix]) - float(rel_y))
+            if d < best_diff:
+                best_diff = d
+                best_l = l_idx
+        return best_l if best_l >= 0 else 0
+
+    def _alloc_or_match_surface_layer(self, iz: int, ix: int, rel_y: float) -> Tuple[int, bool]:
+        """
+        Match an observed surface height `rel_y` at `(iz, ix)` to an existing layer within
+        `LAYER_MERGE_TOL_M` (1.15m), or allocate a fresh layer slot (`l = 0..2`) for an overpass/underpass!
+        Returns `(layer_idx, is_new_layer)`.
+        """
+        best_l = -1
+        best_diff = 1e9
+        first_empty = -1
+        for l_idx in range(self.num_layers):
+            occ = int(self.occ_layers[l_idx, iz, ix])
+            if occ == self.UNKNOWN:
+                if first_empty < 0:
+                    first_empty = l_idx
+                continue
+            d = abs(float(self.elev_layers[l_idx, iz, ix]) - float(rel_y))
+            if d < best_diff:
+                best_diff = d
+                best_l = l_idx
+        if best_l >= 0 and best_diff <= self.LAYER_MERGE_TOL_M:
+            return best_l, False
+        if first_empty >= 0:
+            self.elev_layers[first_empty, iz, ix] = float(rel_y)
+            return first_empty, True
+        return (best_l if best_l >= 0 else 0), False
+
+    def has_headroom_at(self, l_idx: int, iz: int, ix: int) -> bool:
+        """Return False if another FREE surface layer sits directly overhead with < 1.65m headroom."""
+        e_l = float(self.elev_layers[l_idx, iz, ix])
+        for k_idx in range(self.num_layers):
+            if k_idx == l_idx:
+                continue
+            if int(self.occ_layers[k_idx, iz, ix]) == self.FREE:
+                gap = float(self.elev_layers[k_idx, iz, ix]) - e_l
+                if 0.35 < gap < self.UNDERPASS_MIN_HEADROOM_M:
+                    return False
+        return True
+
     def reset_full_episode(self) -> None:
-        self.occ_state.fill(self.UNKNOWN)
-        self.wall_score.fill(0.0)
-        self.surface_map.fill(0.0)
-        self.surface_obs_age.fill(99.0)
-        self.elev_map.fill(0.0)
-        self.visit_freshness.fill(0.0)
-        self.dwell_saturation.fill(0.0)
-        self.strategic_hazard_scar.fill(0.0)
-        self._hazard_scar_tail.fill(0.0)
+        self.occ_layers.fill(self.UNKNOWN)
+        self.wall_layers.fill(0.0)
+        self.surface_layers.fill(0.0)
+        self.surface_age_layers.fill(99.0)
+        self.elev_layers.fill(0.0)
+        self.visit_layers.fill(0.0)
+        self.dwell_layers.fill(0.0)
+        self.scar_layers.fill(0.0)
+        self._scar_tail_layers.fill(0.0)
         self._committed_frontier_cell = None
         self._committed_frontier_ticks = 0
         self._committed_flank_side = 0
         self._committed_flank_ticks = 0
         self._map_step_counter = 0
+        self._last_ego_rel_y = 0.0
         self._route_cache.clear()
 
     def set_strategic_lane_weights(
@@ -159,34 +275,38 @@ class MultiLayerCognitiveFieldMap3D:
         changed = any(abs(w_tup[i] - self.strategic_lane_weights[i]) > 0.02 for i in range(3))
         self.set_strategic_lane_weights(w_tup[0], w_tup[1], w_tup[2], clear_commitment=changed)
 
-    def register_strategic_hazard_scar(self, dead_x: float, dead_z: float) -> None:
+    def register_strategic_hazard_scar(self, dead_x: float, dead_z: float, dead_y: Optional[float] = None) -> None:
         """
-        Deposit a two-pole fractional (Mittag-Leffler-like) danger memory around a splat site [v2.3.2]:
-        fast transient sheds quickly so M0 will not swing to stadium rims, while `_hazard_scar_tail`
-        preserves a subtle power-law caution trace at repeated ambush sites.
+        Deposit a two-pole fractional (Mittag-Leffler-like) danger memory around a splat site [v2.3.2/v2.4.0]
+        strictly on the surface layer matching `dead_y` (e.g. bridge deck scar never falsely scares the underpass!).
         """
         iz, ix = self.world_to_cell(float(dead_x), float(dead_z))
+        rel_y = self._to_rel_y(dead_y)
         tail_w = float(np.clip(1.0 - float(self.frac_memory_alpha), 0.14, 0.65))
         for dz in range(-2, 3):
             for dx in range(-2, 3):
                 jz, jx = iz + dz, ix + dx
                 if 0 <= jz < self.grid_n and 0 <= jx < self.grid_n:
+                    jl = self.resolve_layer_for_height(jz, jx, rel_y)
                     d2 = float(dz * dz + dx * dx)
                     imp = 0.30 / (1.0 + 0.55 * d2)
-                    self._hazard_scar_tail[jz, jx] = min(0.24, float(self._hazard_scar_tail[jz, jx]) + tail_w * 0.42 * imp)
-                    self.strategic_hazard_scar[jz, jx] = min(0.52, float(self.strategic_hazard_scar[jz, jx]) + imp)
+                    self._scar_tail_layers[jl, jz, jx] = min(0.24, float(self._scar_tail_layers[jl, jz, jx]) + tail_w * 0.42 * imp)
+                    self.scar_layers[jl, jz, jx] = min(0.52, float(self.scar_layers[jl, jz, jx]) + imp)
         self._route_cache.clear()
 
     def export_structural_schema(self) -> Dict[str, Any]:
         """
-        Export ONLY stage-invariant structural geometry (`occ_state`, `wall_score`, `elev_map`).
-        Transient match-specific ink/turf (`surface_map`) and visit freshness are intentionally excluded!
+        Export ONLY stage-invariant 3D multi-level structural geometry (`occ_layers`, `wall_layers`, `elev_layers`).
+        Transient match-specific ink/turf (`surface_layers`) and visit freshness are intentionally excluded!
         """
-        explored = int(np.sum(self.occ_state != self.UNKNOWN))
+        explored = int(np.sum(self.occ_layers != self.UNKNOWN))
         return {
-            "occ_state": self.occ_state.copy(),
-            "wall_score": self.wall_score.copy(),
-            "elev_map": self.elev_map.copy(),
+            "occ_layers": self.occ_layers.copy(),
+            "wall_layers": self.wall_layers.copy(),
+            "elev_layers": self.elev_layers.copy(),
+            "occ_state": self.occ_layers[0].copy(),
+            "wall_score": self.wall_layers[0].copy(),
+            "elev_map": self.elev_layers[0].copy(),
             "explored_cells": explored,
         }
 
@@ -198,57 +318,72 @@ class MultiLayerCognitiveFieldMap3D:
     ) -> None:
         """
         Start a new match on a known stage:
-          - Wipes 100% of dynamic match-specific turf (`surface_map = 0.0`), freshness, and route caches
-            to prevent proactive ink hallucination from the previous match.
-          - Restores structural traversability (`occ_state`) & 3D elevation (`elev_map`) with plastic
-            `wall_score * retention` so dynamic stage variants remain adaptable.
+          - Wipes 100% of dynamic match-specific turf (`surface_layers = 0.0`), freshness, and route caches.
+          - Restores full 3D multi-level traversability (`occ_layers`) & elevations (`elev_layers`) with plastic
+            `wall_layers * retention` (also safely imports legacy 2D single-layer schemas into Layer 0).
         """
         self.reset_full_episode()
-        occ = schema.get("occ_state")
-        wsc = schema.get("wall_score")
-        elv = schema.get("elev_map")
-        if occ is not None and occ.shape == self.occ_state.shape:
-            self.occ_state[:, :] = occ
-        if wsc is not None and wsc.shape == self.wall_score.shape:
-            self.wall_score[:, :] = np.asarray(wsc, dtype=np.float32) * float(np.clip(retention, 0.50, 0.98))
-        if elv is not None and elv.shape == self.elev_map.shape:
-            self.elev_map[:, :] = np.asarray(elv, dtype=np.float32)
+        ret = float(np.clip(retention, 0.50, 0.98))
+        occ_l = schema.get("occ_layers")
+        wsc_l = schema.get("wall_layers")
+        elv_l = schema.get("elev_layers")
+        if occ_l is not None and occ_l.shape == self.occ_layers.shape:
+            self.occ_layers[:, :, :] = occ_l
+            if wsc_l is not None and wsc_l.shape == self.wall_layers.shape:
+                self.wall_layers[:, :, :] = np.asarray(wsc_l, dtype=np.float32) * ret
+            if elv_l is not None and elv_l.shape == self.elev_layers.shape:
+                self.elev_layers[:, :, :] = np.asarray(elv_l, dtype=np.float32)
+        else:
+            occ = schema.get("occ_state")
+            wsc = schema.get("wall_score")
+            elv = schema.get("elev_map")
+            if occ is not None and occ.shape == self.occ_layers[0].shape:
+                self.occ_layers[0, :, :] = occ
+            if wsc is not None and wsc.shape == self.wall_layers[0].shape:
+                self.wall_layers[0, :, :] = np.asarray(wsc, dtype=np.float32) * ret
+            if elv is not None and elv.shape == self.elev_layers[0].shape:
+                self.elev_layers[0, :, :] = np.asarray(elv, dtype=np.float32)
 
+        sp_rel_y = self._to_rel_y(float(spawn_pos[1]) if len(spawn_pos) > 1 else 0.0)
+        self._last_ego_rel_y = sp_rel_y
         iz, ix = self.world_to_cell(float(spawn_pos[0]), float(spawn_pos[2]))
         for dz in (-1, 0, 1):
             for dx in (-1, 0, 1):
                 jz = int(np.clip(iz + dz, 0, self.grid_n - 1))
                 jx = int(np.clip(ix + dx, 0, self.grid_n - 1))
-                self.occ_state[jz, jx] = self.FREE
-                self.wall_score[jz, jx] = 0.0
-                self.surface_map[jz, jx] = 0.70
-                self.surface_obs_age[jz, jx] = 0.0
-                self.visit_freshness[jz, jx] = 0.75
+                jl, _ = self._alloc_or_match_surface_layer(jz, jx, sp_rel_y)
+                self.occ_layers[jl, jz, jx] = self.FREE
+                self.wall_layers[jl, jz, jx] = 0.0
+                self.surface_layers[jl, jz, jx] = 0.70
+                self.surface_age_layers[jl, jz, jx] = 0.0
+                self.visit_layers[jl, jz, jx] = 0.75
 
     def on_mid_episode_respawn(self, spawn_pos: np.ndarray) -> None:
         """
-        Preserve structural wall map & explored surface beliefs across mid-match respawns,
-        while aging unobserved surface cells slightly (time passed during respawn) and
-        marking the spawn pad as traversable friendly turf.
+        Preserve 3D multi-level wall map & explored surface beliefs across mid-match respawns,
+        while aging unobserved surface cells slightly and marking the spawn pad on the spawn layer.
         """
-        self.surface_map *= 0.85
-        self.surface_obs_age += 2.5
-        self.dwell_saturation *= 0.35
+        self.surface_layers *= 0.85
+        self.surface_age_layers += 2.5
+        self.dwell_layers *= 0.35
         self._committed_frontier_cell = None
         self._committed_frontier_ticks = 0
         self._committed_flank_side = 0
         self._committed_flank_ticks = 0
         self._route_cache.clear()
+        sp_rel_y = self._to_rel_y(float(spawn_pos[1]) if len(spawn_pos) > 1 else 0.0)
+        self._last_ego_rel_y = sp_rel_y
         iz, ix = self.world_to_cell(float(spawn_pos[0]), float(spawn_pos[2]))
         for dz in (-1, 0, 1):
             for dx in (-1, 0, 1):
                 jz = int(np.clip(iz + dz, 0, self.grid_n - 1))
                 jx = int(np.clip(ix + dx, 0, self.grid_n - 1))
-                self.occ_state[jz, jx] = self.FREE
-                self.wall_score[jz, jx] = 0.0
-                self.surface_map[jz, jx] = max(0.65, float(self.surface_map[jz, jx]))
-                self.surface_obs_age[jz, jx] = 0.0
-                self.visit_freshness[jz, jx] = 1.0
+                jl, _ = self._alloc_or_match_surface_layer(jz, jx, sp_rel_y)
+                self.occ_layers[jl, jz, jx] = self.FREE
+                self.wall_layers[jl, jz, jx] = 0.0
+                self.surface_layers[jl, jz, jx] = max(0.65, float(self.surface_layers[jl, jz, jx]))
+                self.surface_age_layers[jl, jz, jx] = 0.0
+                self.visit_layers[jl, jz, jx] = 1.0
 
     def world_to_cell(self, x: float, z: float) -> Tuple[int, int]:
         ix = int(np.clip(math.floor((float(x) - float(self.wmin[0])) / self.cell_w), 0, self.grid_n - 1))
@@ -263,14 +398,14 @@ class MultiLayerCognitiveFieldMap3D:
     def sync_tactical_overview(self, overview_surface_grid: np.ndarray, blend: float = 0.65) -> None:
         """
         Optional low-rate tactical HUD map sync (e.g., tactical overhead turf map):
-        Updates ONLY floor surface beliefs (`surface_map`), never leaking hidden enemy positions.
+        Updates ONLY Layer-0 floor surface beliefs, never leaking hidden enemy positions.
         """
         g = np.asarray(overview_surface_grid, dtype=np.float32)
         if g.shape != (self.grid_n, self.grid_n):
             return
         b = float(np.clip(blend, 0.05, 1.0))
-        self.surface_map = np.clip((1.0 - b) * self.surface_map + b * g, -1.0, 1.0)
-        self.surface_obs_age = np.minimum(self.surface_obs_age, 0.5)
+        self.surface_layers[0] = np.clip((1.0 - b) * self.surface_layers[0] + b * g, -1.0, 1.0)
+        self.surface_age_layers[0] = np.minimum(self.surface_age_layers[0], 0.5)
 
     def integrate_first_person_frame(
         self,
@@ -285,28 +420,33 @@ class MultiLayerCognitiveFieldMap3D:
         epistemic_uncert_16: Optional[np.ndarray] = None,
     ) -> Tuple[float, float]:
         """
-        Vectorized 60Hz integration of 1st-person dorsal+ventral rays & footstep proprioception.
-        Returns `(friendly_turf_ratio, enemy_turf_ratio)` over explored traversable cells.
+        60Hz 3D Multi-Level Surface integration of 1st-person dorsal+ventral rays & footstep proprioception.
+        Automatically clusters bridges/overpasses into independent height layers (`L=3`) with vertical-band walls!
+        Returns `(friendly_turf_ratio, enemy_turf_ratio)` over explored traversable cells across all layers.
         """
-        # 1. Temporal staleness decay on unobserved surface & visit freshness (+ v2.3.2 heavy-tail scar memory)
         self._map_step_counter += 1
-        if np.any(self._hazard_scar_tail > 1e-4):
-            self._hazard_scar_tail *= math.exp(-0.012 * float(dt))
-        if _NATIVE_LIB is not None and self.occ_state.flags["C_CONTIGUOUS"]:
+        ego_rel_y = self._to_rel_y(float(believed_pos[1]))
+        self._last_ego_rel_y = ego_rel_y
+
+        if np.any(self._scar_tail_layers > 1e-4):
+            self._scar_tail_layers *= math.exp(-0.012 * float(dt))
+
+        if _NATIVE_LIB is not None and hasattr(_NATIVE_LIB, "ub3d_integrate_first_person_frame_mls") and self.occ_layers.flags["C_CONTIGUOUS"]:
             surf_posture = float(proprio[PROPRIO_IDX_SURFACE_POSTURE]) if proprio.shape[0] > PROPRIO_IDX_SURFACE_POSTURE else 0.45
             fov_c = np.ascontiguousarray(fovea_patch, dtype=np.float32)
             vent_ptr = _f32_ptr(np.ascontiguousarray(ventral_patch, dtype=np.float32)) if ventral_patch is not None else None
             unc_ptr = _f32_ptr(np.ascontiguousarray(epistemic_uncert_16, dtype=np.float32)) if epistemic_uncert_16 is not None else None
             out_r2 = np.zeros(2, dtype=np.float32)
-            _NATIVE_LIB.ub3d_integrate_first_person_frame(
-                _u8_ptr(self.occ_state),
-                _f32_ptr(self.wall_score),
-                _f32_ptr(self.surface_map),
-                _f32_ptr(self.surface_obs_age),
-                _f32_ptr(self.elev_map),
-                _f32_ptr(self.visit_freshness),
-                _f32_ptr(self.dwell_saturation),
-                _f32_ptr(self.strategic_hazard_scar),
+            _NATIVE_LIB.ub3d_integrate_first_person_frame_mls(
+                _u8_ptr(self.occ_layers),
+                _f32_ptr(self.wall_layers),
+                _f32_ptr(self.surface_layers),
+                _f32_ptr(self.surface_age_layers),
+                _f32_ptr(self.elev_layers),
+                _f32_ptr(self.visit_layers),
+                _f32_ptr(self.dwell_layers),
+                _f32_ptr(self.scar_layers),
+                int(self.num_layers),
                 int(self.grid_n),
                 float(self.wmin[0]), float(self.wmin[1]), float(self.wmin[2]),
                 float(self.cell_w), float(self.cell_d),
@@ -319,46 +459,50 @@ class MultiLayerCognitiveFieldMap3D:
                 _f32_ptr(fov_c), vent_ptr, unc_ptr,
                 _f32_ptr(out_r2),
             )
-            if np.any(self._hazard_scar_tail > 1e-4):
-                np.maximum(self.strategic_hazard_scar, self._hazard_scar_tail, out=self.strategic_hazard_scar)
+            if np.any(self._scar_tail_layers > 1e-4):
+                np.maximum(self.scar_layers, self._scar_tail_layers, out=self.scar_layers)
             return float(out_r2[0]), float(out_r2[1])
 
-        self.surface_obs_age = np.minimum(99.0, self.surface_obs_age + float(dt))
+        # 1. Temporal staleness decay across all 3 surface layers
+        np.minimum(99.0, self.surface_age_layers + float(dt), out=self.surface_age_layers)
         if self.surface_decay_per_sec > 0.0:
-            stale_mask = self.surface_obs_age > 1.0
+            stale_mask = self.surface_age_layers > 1.0
             if np.any(stale_mask):
                 decay_k = math.exp(-self.surface_decay_per_sec * float(dt))
-                self.surface_map = np.where(stale_mask, self.surface_map * decay_k, self.surface_map)
-        self.visit_freshness *= math.exp(-0.025 * float(dt))
-        self.dwell_saturation *= math.exp(-0.085 * float(dt))
-        self.strategic_hazard_scar = np.maximum(
-            self.strategic_hazard_scar * math.exp(-0.095 * float(dt)),
-            self._hazard_scar_tail,
-        )
+                self.surface_layers[stale_mask] *= decay_k
+        self.visit_layers *= math.exp(-0.025 * float(dt))
+        self.dwell_layers *= math.exp(-0.085 * float(dt))
+        self.scar_layers *= math.exp(-0.095 * float(dt))
+        if np.any(self._scar_tail_layers > 1e-4):
+            np.maximum(self.scar_layers, self._scar_tail_layers, out=self.scar_layers)
 
-        # 2. Mark ego footprint & proprioceptive surface contact (including immediate 4-connected touch radius)
+        # 2. Mark ego footprint & proprioceptive surface contact strictly on the agent's current height layer!
         ego_iz, ego_ix = self.world_to_cell(float(believed_pos[0]), float(believed_pos[2]))
-        self.occ_state[ego_iz, ego_ix] = self.FREE
-        self.wall_score[ego_iz, ego_ix] = max(0.0, float(self.wall_score[ego_iz, ego_ix]) - 0.5)
-        self.visit_freshness[ego_iz, ego_ix] = 1.0
-        self.dwell_saturation[ego_iz, ego_ix] = min(2.5, float(self.dwell_saturation[ego_iz, ego_ix]) + 0.42 * float(dt))
+        ego_l, _ = self._alloc_or_match_surface_layer(ego_iz, ego_ix, ego_rel_y)
+        self.occ_layers[ego_l, ego_iz, ego_ix] = self.FREE
+        self.wall_layers[ego_l, ego_iz, ego_ix] = max(0.0, float(self.wall_layers[ego_l, ego_iz, ego_ix]) - 0.5)
+        self.elev_layers[ego_l, ego_iz, ego_ix] = 0.70 * float(self.elev_layers[ego_l, ego_iz, ego_ix]) + 0.30 * ego_rel_y
+        self.visit_layers[ego_l, ego_iz, ego_ix] = 1.0
+        self.dwell_layers[ego_l, ego_iz, ego_ix] = min(2.5, float(self.dwell_layers[ego_l, ego_iz, ego_ix]) + 0.42 * float(dt))
         for ndz, ndx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
             jz, jx = ego_iz + ndz, ego_ix + ndx
             if 0 <= jz < self.grid_n and 0 <= jx < self.grid_n:
-                if int(self.occ_state[jz, jx]) == self.UNKNOWN:
-                    self.occ_state[jz, jx] = self.FREE
-                self.visit_freshness[jz, jx] = max(float(self.visit_freshness[jz, jx]), 0.88)
-                self.dwell_saturation[jz, jx] = min(2.5, float(self.dwell_saturation[jz, jx]) + 0.24 * float(dt))
+                jl, is_new = self._alloc_or_match_surface_layer(jz, jx, ego_rel_y)
+                if is_new or int(self.occ_layers[jl, jz, jx]) == self.UNKNOWN:
+                    self.occ_layers[jl, jz, jx] = self.FREE
+                    self.elev_layers[jl, jz, jx] = ego_rel_y
+                self.visit_layers[jl, jz, jx] = max(float(self.visit_layers[jl, jz, jx]), 0.88)
+                self.dwell_layers[jl, jz, jx] = min(2.5, float(self.dwell_layers[jl, jz, jx]) + 0.24 * float(dt))
 
         surf_posture = float(proprio[PROPRIO_IDX_SURFACE_POSTURE]) if proprio.shape[0] > PROPRIO_IDX_SURFACE_POSTURE else 0.45
         if surf_posture >= 0.62:
-            self.surface_map[ego_iz, ego_ix] = float(np.clip(0.35 * self.surface_map[ego_iz, ego_ix] + 0.65 * 0.90, -1.0, 1.0))
-            self.surface_obs_age[ego_iz, ego_ix] = 0.0
+            self.surface_layers[ego_l, ego_iz, ego_ix] = float(np.clip(0.35 * self.surface_layers[ego_l, ego_iz, ego_ix] + 0.65 * 0.90, -1.0, 1.0))
+            self.surface_age_layers[ego_l, ego_iz, ego_ix] = 0.0
         elif surf_posture <= 0.20:
-            self.surface_map[ego_iz, ego_ix] = float(np.clip(0.35 * self.surface_map[ego_iz, ego_ix] - 0.65 * 0.90, -1.0, 1.0))
-            self.surface_obs_age[ego_iz, ego_ix] = 0.0
+            self.surface_layers[ego_l, ego_iz, ego_ix] = float(np.clip(0.35 * self.surface_layers[ego_l, ego_iz, ego_ix] - 0.65 * 0.90, -1.0, 1.0))
+            self.surface_age_layers[ego_l, ego_iz, ego_ix] = 0.0
 
-        # 3. Project 16x16 foveal rays into 3D world coordinates
+        # 3. Project 16x16 foveal rays into 3D world coordinates (eye height = believed_pos.y + 1.18m approx, or believed_pos directly)
         if abs(self._cached_tan_deg - float(fovea_half_angle_deg)) > 1e-3 or self._uu is None:
             th = math.tan(math.radians(float(fovea_half_angle_deg)))
             u = np.linspace(-th, th, FOVEA_W, dtype=np.float32)
@@ -388,17 +532,25 @@ class MultiLayerCognitiveFieldMap3D:
         hit_pts = believed_pos[None, None, :] + dist_m[:, :, None] * dirs
         valid_hit = (norm_d > 0.03) & (dist_m > 0.25) & (conf_w > 0.30)
 
-        # Mark intermediate ray samples along horizontal rays as FREE (clears dynamic obstacles)
+        # Height-matched intermediate horizontal ray clearing (never erases walls on a different bridge layer!)
         mid_pts = believed_pos[None, None, :] + (0.55 * dist_m)[:, :, None] * dirs
         mid_mask = (dist_m > 1.6) & (np.abs(dirs[:, :, 1]) < 0.45) & (conf_w > 0.35)
         if np.any(mid_mask):
-            m_ix = np.clip(np.floor((mid_pts[:, :, 0][mid_mask] - self.wmin[0]) / self.cell_w).astype(np.int32), 0, self.grid_n - 1)
-            m_iz = np.clip(np.floor((mid_pts[:, :, 2][mid_mask] - self.wmin[2]) / self.cell_d).astype(np.int32), 0, self.grid_n - 1)
-            self.wall_score[m_iz, m_ix] = np.maximum(0.0, self.wall_score[m_iz, m_ix] - 0.18)
-            self.occ_state[m_iz, m_ix] = np.where(self.wall_score[m_iz, m_ix] < 0.45, self.FREE, self.occ_state[m_iz, m_ix])
-            self.visit_freshness[m_iz, m_ix] = np.maximum(self.visit_freshness[m_iz, m_ix], 0.55)
+            m_xs = mid_pts[:, :, 0][mid_mask]
+            m_ys = mid_pts[:, :, 1][mid_mask] - float(self.wmin[1])
+            m_zs = mid_pts[:, :, 2][mid_mask]
+            m_ixs = np.clip(np.floor((m_xs - self.wmin[0]) / self.cell_w).astype(np.int32), 0, self.grid_n - 1)
+            m_izs = np.clip(np.floor((m_zs - self.wmin[2]) / self.cell_d).astype(np.int32), 0, self.grid_n - 1)
+            for iz_i, ix_i, ry_i in zip(m_izs.tolist(), m_ixs.tolist(), m_ys.tolist()):
+                ml, is_new = self._alloc_or_match_surface_layer(iz_i, ix_i, float(np.clip(ry_i, -4.0, 8.0)))
+                if is_new:
+                    self.elev_layers[ml, iz_i, ix_i] = float(np.clip(ry_i, -4.0, 8.0))
+                self.wall_layers[ml, iz_i, ix_i] = max(0.0, float(self.wall_layers[ml, iz_i, ix_i]) - 0.18)
+                if float(self.wall_layers[ml, iz_i, ix_i]) < 0.45:
+                    self.occ_layers[ml, iz_i, ix_i] = self.FREE
+                self.visit_layers[ml, iz_i, ix_i] = max(float(self.visit_layers[ml, iz_i, ix_i]), 0.55)
 
-        # Floor / elevated walkable platform hits (`ny > 0.58`)
+        # Floor / elevated bridge deck hits (`ny > 0.58`) -> clustered dynamically into `L=3` independent surface layers!
         floor_mask = valid_hit & (ny > 0.58)
         if np.any(floor_mask):
             fx = hit_pts[:, :, 0][floor_mask]
@@ -406,54 +558,75 @@ class MultiLayerCognitiveFieldMap3D:
             fz = hit_pts[:, :, 2][floor_mask]
             fsal = sal[floor_mask]
             fw = conf_w[floor_mask]
-
-            f_ix = np.clip(np.floor((fx - self.wmin[0]) / self.cell_w).astype(np.int32), 0, self.grid_n - 1)
-            f_iz = np.clip(np.floor((fz - self.wmin[2]) / self.cell_d).astype(np.int32), 0, self.grid_n - 1)
-
-            self.wall_score[f_iz, f_ix] = np.maximum(0.0, self.wall_score[f_iz, f_ix] - 0.25 * fw)
-            self.occ_state[f_iz, f_ix] = np.where(self.wall_score[f_iz, f_ix] < 0.50, self.FREE, self.occ_state[f_iz, f_ix])
-            rel_elev = np.clip(fy - float(self.wmin[1]), -4.0, 4.0)
-            self.elev_map[f_iz, f_ix] = 0.70 * self.elev_map[f_iz, f_ix] + 0.30 * rel_elev
-            self.visit_freshness[f_iz, f_ix] = np.maximum(self.visit_freshness[f_iz, f_ix], 0.85 * fw)
-
-            # Decode surface turf valence from dorsal salience channel (and ventral color when neutral)
-            surf_obs = np.where(fsal > 0.66, 1.0, np.where(fsal < 0.36, -1.0, 0.0)).astype(np.float32)
+            f_ixs = np.clip(np.floor((fx - self.wmin[0]) / self.cell_w).astype(np.int32), 0, self.grid_n - 1)
+            f_izs = np.clip(np.floor((fz - self.wmin[2]) / self.cell_d).astype(np.int32), 0, self.grid_n - 1)
+            surf_obs_arr = np.where(fsal > 0.66, 1.0, np.where(fsal < 0.36, -1.0, 0.0)).astype(np.float32)
             if ventral_patch is not None:
                 vp = np.asarray(ventral_patch, dtype=np.float32).reshape(FOVEA_H, FOVEA_W, VENTRAL_C)
                 by_fl = vp[:, :, 1][floor_mask]
                 rg_fl = vp[:, :, 0][floor_mask]
-                # Subtle ventral tie-breaker only when dorsal code is near-ambiguous
                 ambig = (fsal >= 0.36) & (fsal <= 0.66) & (np.abs(by_fl - rg_fl) > 0.45)
-                surf_obs = np.where(ambig, np.clip(by_fl - rg_fl, -0.75, 0.75), surf_obs)
+                surf_obs_arr = np.where(ambig, np.clip(by_fl - rg_fl, -0.75, 0.75), surf_obs_arr)
 
-            alpha_s = np.clip(0.45 * fw, 0.10, 0.55)
-            self.surface_map[f_iz, f_ix] = np.clip(
-                (1.0 - alpha_s) * self.surface_map[f_iz, f_ix] + alpha_s * surf_obs,
-                -1.0,
-                1.0,
-            )
-            self.surface_obs_age[f_iz, f_ix] = 0.0
+            for iz_i, ix_i, fy_i, s_obs, fw_i in zip(
+                f_izs.tolist(), f_ixs.tolist(), fy.tolist(), surf_obs_arr.tolist(), fw.tolist()
+            ):
+                rel_e = float(np.clip(fy_i - float(self.wmin[1]), -4.0, 8.0))
+                fl, is_new = self._alloc_or_match_surface_layer(iz_i, ix_i, rel_e)
+                self.wall_layers[fl, iz_i, ix_i] = max(0.0, float(self.wall_layers[fl, iz_i, ix_i]) - 0.25 * fw_i)
+                if float(self.wall_layers[fl, iz_i, ix_i]) < 0.50:
+                    self.occ_layers[fl, iz_i, ix_i] = self.FREE
+                if is_new:
+                    self.elev_layers[fl, iz_i, ix_i] = rel_e
+                else:
+                    self.elev_layers[fl, iz_i, ix_i] = 0.70 * float(self.elev_layers[fl, iz_i, ix_i]) + 0.30 * rel_e
+                self.visit_layers[fl, iz_i, ix_i] = max(float(self.visit_layers[fl, iz_i, ix_i]), 0.85 * fw_i)
+                alpha_s = float(np.clip(0.45 * fw_i, 0.10, 0.55))
+                self.surface_layers[fl, iz_i, ix_i] = float(
+                    np.clip((1.0 - alpha_s) * float(self.surface_layers[fl, iz_i, ix_i]) + alpha_s * s_obs, -1.0, 1.0)
+                )
+                self.surface_age_layers[fl, iz_i, ix_i] = 0.0
 
-        # Vertical structural obstacle / cover wall hits (`|ny| < 0.42`, excluding interactive goals/objectives/actors `sal >= 0.70`)
-        wall_mask = valid_hit & (np.abs(ny) < 0.42) & (sal < 0.70) & (hit_pts[:, :, 1] < float(believed_pos[1]) + 1.6)
+        # Vertical-Band Wall Assimilation (`|ny| < 0.42`, excluding actors/objectives `sal >= 0.70`):
+        # ONLY walls off surface layers whose vertical human-body band `[elev - 0.25, elev + 1.55]` overlaps `wy`!
+        wall_mask = valid_hit & (np.abs(ny) < 0.42) & (sal < 0.70)
         if np.any(wall_mask):
             wx = hit_pts[:, :, 0][wall_mask]
             wy = hit_pts[:, :, 1][wall_mask]
             wz = hit_pts[:, :, 2][wall_mask]
             ww = conf_w[wall_mask]
-            w_ix = np.clip(np.floor((wx - self.wmin[0]) / self.cell_w).astype(np.int32), 0, self.grid_n - 1)
-            w_iz = np.clip(np.floor((wz - self.wmin[2]) / self.cell_d).astype(np.int32), 0, self.grid_n - 1)
-            self.wall_score[w_iz, w_ix] = np.minimum(3.0, self.wall_score[w_iz, w_ix] + 0.38 * ww)
-            self.occ_state[w_iz, w_ix] = np.where(self.wall_score[w_iz, w_ix] >= 0.75, self.WALL, self.occ_state[w_iz, w_ix])
-            self.elev_map[w_iz, w_ix] = np.maximum(self.elev_map[w_iz, w_ix], np.clip(wy - float(self.wmin[1]), 0.0, 4.0))
-            self.visit_freshness[w_iz, w_ix] = np.maximum(self.visit_freshness[w_iz, w_ix], 0.70 * ww)
+            w_ixs = np.clip(np.floor((wx - self.wmin[0]) / self.cell_w).astype(np.int32), 0, self.grid_n - 1)
+            w_izs = np.clip(np.floor((wz - self.wmin[2]) / self.cell_d).astype(np.int32), 0, self.grid_n - 1)
+            for iz_i, ix_i, wy_i, ww_i in zip(w_izs.tolist(), w_ixs.tolist(), wy.tolist(), ww.tolist()):
+                rel_wy = float(np.clip(wy_i - float(self.wmin[1]), -4.0, 8.0))
+                matched_any = False
+                for l_idx in range(self.num_layers):
+                    if int(self.occ_layers[l_idx, iz_i, ix_i]) == self.UNKNOWN:
+                        continue
+                    el = float(self.elev_layers[l_idx, iz_i, ix_i])
+                    if (el - self.WALL_BAND_BELOW_M) <= rel_wy <= (el + self.WALL_BAND_ABOVE_M):
+                        self.wall_layers[l_idx, iz_i, ix_i] = min(3.0, float(self.wall_layers[l_idx, iz_i, ix_i]) + 0.38 * ww_i)
+                        if float(self.wall_layers[l_idx, iz_i, ix_i]) >= 0.75:
+                            self.occ_layers[l_idx, iz_i, ix_i] = self.WALL
+                        self.visit_layers[l_idx, iz_i, ix_i] = max(float(self.visit_layers[l_idx, iz_i, ix_i]), 0.70 * ww_i)
+                        matched_any = True
+                if (not matched_any) and (rel_wy < ego_rel_y + 1.65):
+                    # Unexplored column: allocate wall on the layer matching its estimated base height
+                    est_base = max(0.0, rel_wy - 0.60)
+                    wl_i, is_new = self._alloc_or_match_surface_layer(iz_i, ix_i, est_base)
+                    if is_new:
+                        self.elev_layers[wl_i, iz_i, ix_i] = est_base
+                    self.wall_layers[wl_i, iz_i, ix_i] = min(3.0, float(self.wall_layers[wl_i, iz_i, ix_i]) + 0.38 * ww_i)
+                    if float(self.wall_layers[wl_i, iz_i, ix_i]) >= 0.75:
+                        self.occ_layers[wl_i, iz_i, ix_i] = self.WALL
+                    self.visit_layers[wl_i, iz_i, ix_i] = max(float(self.visit_layers[wl_i, iz_i, ix_i]), 0.70 * ww_i)
 
-        free_cells = self.occ_state == self.FREE
+        free_cells = self.occ_layers == self.FREE
         n_free = int(np.sum(free_cells))
         if n_free <= 0:
             return 0.0, 0.0
-        friendly_ratio = float(np.sum(free_cells & (self.surface_map > 0.25))) / float(n_free)
-        enemy_ratio = float(np.sum(free_cells & (self.surface_map < -0.25))) / float(n_free)
+        friendly_ratio = float(np.sum(free_cells & (self.surface_layers > 0.25))) / float(n_free)
+        enemy_ratio = float(np.sum(free_cells & (self.surface_layers < -0.25))) / float(n_free)
         return friendly_ratio, enemy_ratio
 
     def find_best_frontier_or_turf_target(
@@ -461,107 +634,139 @@ class MultiLayerCognitiveFieldMap3D:
         ego_xz: np.ndarray,
         unknown_weight: float = 2.2,
         turf_weight: float = 1.8,
+        ego_y: Optional[float] = None,
     ) -> Tuple[np.ndarray, float, bool]:
         """
-        Select the highest-salience reachable frontier cell balancing:
-          1. Epistemic exploration (`UNKNOWN` cells adjacent to `FREE` cells, or low `visit_freshness`)
-          2. Territorial surface expansion (`FREE` cells currently Enemy `< 0` or Neutral `~ 0`)
+        Select the highest-salience reachable frontier cell across ALL 3D surface layers (`L=3`),
+        balancing same-layer / ramp-accessible unknown exploration & unpainted turf expansion.
         Returns `(unit_dir_xz, norm_dist, valid)`.
         """
         ego_iz, ego_ix = self.world_to_cell(float(ego_xz[0]), float(ego_xz[1]))
-        if _NATIVE_LIB is not None and self.occ_state.flags["C_CONTIGUOUS"]:
-            ccz, ccx = self._committed_frontier_cell if self._committed_frontier_cell is not None else (-1, -1)
+        ego_rel_y = self._to_rel_y(ego_y)
+        ego_l = self.resolve_layer_for_height(ego_iz, ego_ix, ego_rel_y)
+
+        if _NATIVE_LIB is not None and hasattr(_NATIVE_LIB, "ub3d_select_frontier_cell_mls") and self.occ_layers.flags["C_CONTIGUOUS"]:
+            ccl, ccz, ccx = self._committed_frontier_cell if self._committed_frontier_cell is not None else (-1, -1, -1)
+            out_bl = _ctypes.c_int(-1)
             out_bz = _ctypes.c_int(-1)
             out_bx = _ctypes.c_int(-1)
             out_nt = _ctypes.c_int(0)
-            rc = _NATIVE_LIB.ub3d_select_frontier_cell(
-                _u8_ptr(self.occ_state),
-                _f32_ptr(self.surface_map),
-                _f32_ptr(self.visit_freshness),
+            rc = _NATIVE_LIB.ub3d_select_frontier_cell_mls(
+                _u8_ptr(self.occ_layers),
+                _f32_ptr(self.elev_layers),
+                _f32_ptr(self.surface_layers),
+                _f32_ptr(self.visit_layers),
                 _f32_ptr(self._strategic_lane_mult_grid),
-                _f32_ptr(self.dwell_saturation),
-                _f32_ptr(self.strategic_hazard_scar),
+                _f32_ptr(self.dwell_layers),
+                _f32_ptr(self.scar_layers),
+                int(self.num_layers),
                 int(self.grid_n),
-                int(ego_iz), int(ego_ix),
+                int(ego_l), int(ego_iz), int(ego_ix),
+                float(ego_rel_y),
                 float(unknown_weight), float(turf_weight),
-                int(ccz), int(ccx), int(self._committed_frontier_ticks),
-                _ctypes.byref(out_bz), _ctypes.byref(out_bx), _ctypes.byref(out_nt),
+                int(ccl), int(ccz), int(ccx), int(self._committed_frontier_ticks),
+                _ctypes.byref(out_bl), _ctypes.byref(out_bz), _ctypes.byref(out_bx), _ctypes.byref(out_nt),
             )
             if rc == 0:
                 return np.array([0.0, 1.0], dtype=np.float32), 0.35, True
             if rc == 1:
                 return np.array([0.0, 1.0], dtype=np.float32), 0.25, True
-            bz, bx = int(out_bz.value), int(out_bx.value)
-            self._committed_frontier_cell = (bz, bx)
+            bl, bz, bx = int(out_bl.value), int(out_bz.value), int(out_bx.value)
+            self._committed_frontier_cell = (bl, bz, bx)
             self._committed_frontier_ticks = int(out_nt.value)
             tgt_xz = self.cell_to_world_xz(bz, bx)
-            return self.find_tactical_next_step(ego_xz, tgt_xz)
+            tgt_y = float(self.wmin[1]) + float(self.elev_layers[bl, bz, bx])
+            return self.find_tactical_next_step(ego_xz, tgt_xz, start_y=ego_y, goal_y=tgt_y)
 
-        free_mask = self.occ_state == self.FREE
-        if not np.any(free_mask):
+        free_mask3 = self.occ_layers == self.FREE
+        if not np.any(free_mask3):
             return np.array([0.0, 1.0], dtype=np.float32), 0.35, True
 
-        pad_unk = np.pad((self.occ_state == self.UNKNOWN).astype(np.float32), 1, mode="constant", constant_values=0.0)
-        unk_adj = pad_unk[:-2, 1:-1] + pad_unk[2:, 1:-1] + pad_unk[1:-1, :-2] + pad_unk[1:-1, 2:]
-
-        unpainted_gain = np.clip(0.65 - self.surface_map, 0.0, 1.65)
-        stale_gain = np.clip(1.0 - self.visit_freshness, 0.0, 1.0)
-
         dist_cells = np.hypot(self._xx_grid - float(ego_ix), self._zz_grid - float(ego_iz))
-        valid_cand = free_mask & (dist_cells >= 1.8)
-        if not np.any(valid_cand):
+        best_score = -1e9
+        bl, bz, bx = -1, -1, -1
+        comm_score = -1e9
+        any_valid = False
+
+        for l_idx in range(self.num_layers):
+            fm = free_mask3[l_idx]
+            if not np.any(fm):
+                continue
+            pad_unk = np.pad((self.occ_layers[l_idx] == self.UNKNOWN).astype(np.float32), 1, mode="constant", constant_values=0.0)
+            unk_adj = pad_unk[:-2, 1:-1] + pad_unk[2:, 1:-1] + pad_unk[1:-1, :-2] + pad_unk[1:-1, 2:]
+            unpainted_gain = np.clip(0.65 - self.surface_layers[l_idx], 0.0, 1.65)
+            stale_gain = np.clip(1.0 - self.visit_layers[l_idx], 0.0, 1.0)
+            vert_pen = 0.22 * np.abs(self.elev_layers[l_idx] - ego_rel_y)
+            sc = (
+                (
+                    float(unknown_weight) * (0.30 * unk_adj + 0.55 * stale_gain)
+                    + float(turf_weight) * unpainted_gain
+                ) * self._strategic_lane_mult_grid
+                - 1.35 * self.dwell_layers[l_idx]
+                - 1.25 * self.scar_layers[l_idx]
+                - 0.20 * dist_cells
+                - vert_pen
+            )
+            if self._committed_frontier_cell is not None and self._committed_frontier_cell[0] == l_idx:
+                _, cz, cx = self._committed_frontier_cell
+                if 0 <= cz < self.grid_n and 0 <= cx < self.grid_n and bool(fm[cz, cx]):
+                    comm_score = float(sc[cz, cx])
+            valid_cand = fm & ((dist_cells >= 1.8) | (l_idx != ego_l))
+            if np.any(valid_cand):
+                any_valid = True
+                masked_sc = np.where(valid_cand, sc, -1e6)
+                flat_i = int(np.argmax(masked_sc))
+                tz_i, tx_i = divmod(flat_i, self.grid_n)
+                v_i = float(masked_sc[tz_i, tx_i])
+                if v_i > best_score:
+                    best_score = v_i
+                    bl, bz, bx = l_idx, tz_i, tx_i
+
+        if not any_valid:
             return np.array([0.0, 1.0], dtype=np.float32), 0.25, True
 
-        score = (
-            (
-                float(unknown_weight) * (0.30 * unk_adj + 0.55 * stale_gain)
-                + float(turf_weight) * unpainted_gain
-            ) * self._strategic_lane_mult_grid
-            - 1.35 * self.dwell_saturation
-            - 1.25 * self.strategic_hazard_scar
-            - 0.20 * dist_cells
-        )
-
-        # Spatial target commitment hysteresis: keep current target until reached (< 1.15 cells) or saturated/stale
-        bz, bx = -1, -1
         if self._committed_frontier_cell is not None:
-            cz, cx = self._committed_frontier_cell
+            cl, cz, cx = self._committed_frontier_cell
             c_dist = math.hypot(float(cx - ego_ix), float(cz - ego_iz))
             if (
-                0 <= cz < self.grid_n
+                0 <= cl < self.num_layers
+                and 0 <= cz < self.grid_n
                 and 0 <= cx < self.grid_n
-                and bool(free_mask[cz, cx])
-                and c_dist >= 1.15
+                and bool(free_mask3[cl, cz, cx])
+                and (c_dist >= 1.15 or cl != ego_l)
                 and self._committed_frontier_ticks < 42
-                and float(score[cz, cx]) > 0.15
+                and comm_score > 0.15
             ):
-                bz, bx = cz, cx
+                bl, bz, bx = cl, cz, cx
                 self._committed_frontier_ticks += 1
-
-        if bz < 0:
-            masked_score = np.where(valid_cand, score, -1e6)
-            flat_idx = int(np.argmax(masked_score))
-            bz, bx = divmod(flat_idx, self.grid_n)
-            self._committed_frontier_cell = (bz, bx)
+            else:
+                self._committed_frontier_cell = (bl, bz, bx)
+                self._committed_frontier_ticks = 1
+        else:
+            self._committed_frontier_cell = (bl, bz, bx)
             self._committed_frontier_ticks = 1
 
         tgt_xz = self.cell_to_world_xz(bz, bx)
-        return self.find_tactical_next_step(ego_xz, tgt_xz)
+        tgt_y = float(self.wmin[1]) + float(self.elev_layers[bl, bz, bx])
+        return self.find_tactical_next_step(ego_xz, tgt_xz, start_y=ego_y, goal_y=tgt_y)
 
-    def find_nearest_friendly_refuge(self, ego_xz: np.ndarray) -> Tuple[np.ndarray, float, bool]:
-        """Locate the nearest traversable cell with Friendly Turf (`surface > 0.30`) or adjacent cover wall."""
+    def find_nearest_friendly_refuge(self, ego_xz: np.ndarray, ego_y: Optional[float] = None) -> Tuple[np.ndarray, float, bool]:
+        """Locate the nearest traversable cell on the agent's current height band with Friendly Turf or adjacent cover."""
         ego_iz, ego_ix = self.world_to_cell(float(ego_xz[0]), float(ego_xz[1]))
-        free_mask = self.occ_state == self.FREE
-        pad_wall = np.pad((self.occ_state == self.WALL).astype(np.float32), 1, mode="constant", constant_values=0.0)
+        ego_rel_y = self._to_rel_y(ego_y)
+        ego_l = self.resolve_layer_for_height(ego_iz, ego_ix, ego_rel_y)
+
+        fm = self.occ_layers[ego_l] == self.FREE
+        pad_wall = np.pad((self.occ_layers[ego_l] == self.WALL).astype(np.float32), 1, mode="constant", constant_values=0.0)
         wall_adj = (pad_wall[:-2, 1:-1] + pad_wall[2:, 1:-1] + pad_wall[1:-1, :-2] + pad_wall[1:-1, 2:]) > 0.5
-        refuge_mask = free_mask & ((self.surface_map > 0.30) | wall_adj)
+        refuge_mask = fm & ((self.surface_layers[ego_l] > 0.30) | wall_adj)
         if not np.any(refuge_mask):
             return np.zeros(2, dtype=np.float32), 1.0, False
         if bool(refuge_mask[ego_iz, ego_ix]):
             return np.zeros(2, dtype=np.float32), 0.0, True
 
         dist_cells = np.hypot(self._xx_grid - float(ego_ix), self._zz_grid - float(ego_iz))
-        quality_cost = dist_cells - 1.2 * np.maximum(0.0, self.surface_map)
+        quality_cost = dist_cells - 1.2 * np.maximum(0.0, self.surface_layers[ego_l])
         quality_cost = np.where(refuge_mask, quality_cost, 1e6)
         bz, bx = divmod(int(np.argmin(quality_cost)), self.grid_n)
         tgt_xz = self.cell_to_world_xz(bz, bx)
@@ -572,100 +777,130 @@ class MultiLayerCognitiveFieldMap3D:
             return np.zeros(2, dtype=np.float32), 0.0, True
         return (delta / d_m).astype(np.float32), float(np.clip(d_m / max_diag, 0.0, 1.0)), True
 
-    def find_tactical_next_step(
+    def find_tactical_next_step_3d(
         self,
-        start_xz: np.ndarray,
-        goal_xz: np.ndarray,
-        threat_xz: Optional[np.ndarray] = None,
-    ) -> Tuple[np.ndarray, float, bool]:
+        start_xyz: np.ndarray,
+        goal_xyz: np.ndarray,
+        threat_xyz: Optional[np.ndarray] = None,
+        enforce_goal_y: bool = True,
+    ) -> Tuple[np.ndarray, float, bool, float]:
         """
-        Surface-and-Threat-Aware Dijkstra path planner on the `48x48` field map:
-          - Avoids `WALL` cells
-          - Prefers fast Friendly Turf (`surface > 0`) and penalizes sticky Enemy Turf (`surface < 0`)
-          - Adds a soft repulsion halo around `threat_xz` so routes naturally flank around danger!
-        Returns `(unit_step_dir_xz, normalized_route_dist, valid)`.
+        True 3D Directed Multi-Level Surface A* (`(layer, z, x)` on `3 x 48 x 48` MLS map):
+          - Bidirectional ramp/floor transitions (`|dh| <= 0.62m`) across matching or adjacent surface layers
+          - One-way drop-down edges (`-3.80m <= dh < -0.62m`) from bridges to lower floors (never bottom-to-top!)
+          - Headroom clearance check (`>= 1.65m`) for passable underpasses vs. low ceilings
+          - 3D goal height matching (`|elev - goal_rel_y| <= 1.15m`) so arriving underneath a bridge
+            never falsely satisfies a goal on top of the bridge!
+        Returns `(unit_step_dir_xz, normalized_route_dist, valid, next_waypoint_world_y)`.
         """
+        start_xz = np.asarray(start_xyz[[0, 2]], dtype=np.float32)
+        goal_xz = np.asarray(goal_xyz[[0, 2]], dtype=np.float32)
+        start_rel_y = self._to_rel_y(float(start_xyz[1]))
+        goal_rel_y = self._to_rel_y(float(goal_xyz[1])) if enforce_goal_y else start_rel_y
+
         direct = goal_xz - start_xz
         direct_d = float(np.linalg.norm(direct))
+        dy_goal = abs(goal_rel_y - start_rel_y) if enforce_goal_y else 0.0
         max_diag = float(math.hypot(float(self.span[0]), float(self.span[2])))
-        if direct_d < 0.45:
+        if direct_d < 0.45 and dy_goal <= self.LAYER_MERGE_TOL_M:
             u = (direct / max(1e-4, direct_d)).astype(np.float32) if direct_d > 1e-4 else np.array([0.0, 1.0], dtype=np.float32)
-            return u, float(np.clip(direct_d / max_diag, 0.0, 1.0)), True
+            self.last_nav_wp_y = float(goal_xyz[1])
+            return u, float(np.clip(direct_d / max_diag, 0.0, 1.0)), True, float(goal_xyz[1])
 
         sz, sx = self.world_to_cell(float(start_xz[0]), float(start_xz[1]))
         gz, gx = self.world_to_cell(float(goal_xz[0]), float(goal_xz[1]))
-        if (sz, sx) == (gz, gx):
-            return (direct / direct_d).astype(np.float32), float(np.clip(direct_d / max_diag, 0.0, 1.0)), True
+        sl = self.resolve_layer_for_height(sz, sx, start_rel_y)
+        if (sz, sx) == (gz, gx) and dy_goal <= self.LAYER_MERGE_TOL_M:
+            u = (direct / max(1e-4, direct_d)).astype(np.float32) if direct_d > 1e-4 else np.array([0.0, 1.0], dtype=np.float32)
+            self.last_nav_wp_y = float(goal_xyz[1])
+            return u, float(np.clip(direct_d / max_diag, 0.0, 1.0)), True, float(goal_xyz[1])
 
         tz, tx = (-999, -999)
-        if threat_xz is not None:
-            tz, tx = self.world_to_cell(float(threat_xz[0]), float(threat_xz[1]))
+        thr_rel_y = 0.0
+        has_thr_y = 0
+        if threat_xyz is not None:
+            tz, tx = self.world_to_cell(float(threat_xyz[0]), float(threat_xyz[2]))
+            thr_rel_y = self._to_rel_y(float(threat_xyz[1]))
+            has_thr_y = 1
 
-        ckey = (sz, sx, gz, gx, tz, tx)
+        gy_bin = int(round(goal_rel_y * 2.0)) if enforce_goal_y else -999
+        ckey = (sl, sz, sx, gz, gx, gy_bin, tz, tx)
         cached = self._route_cache.get(ckey)
         if cached is not None and (self._map_step_counter - cached[0]) <= 3:
-            wp_cached, norm_cached = cached[1], cached[2]
+            wp_cached, norm_cached, wp_y_cached = cached[1], cached[2], cached[3]
+            self.last_nav_wp_y = float(wp_y_cached)
             if wp_cached is None:
-                return (direct / direct_d).astype(np.float32), float(np.clip(direct_d / max_diag, 0.0, 1.0)), True
+                u = (direct / max(1e-4, direct_d)).astype(np.float32) if direct_d > 1e-4 else np.array([0.0, 1.0], dtype=np.float32)
+                return u, norm_cached, True, wp_y_cached
             step_v = wp_cached - start_xz
             sd = float(np.linalg.norm(step_v))
             if sd < 1e-4:
-                step_v = direct
-                sd = direct_d
-            return (step_v / max(1e-4, sd)).astype(np.float32), norm_cached, True
+                step_v = direct if direct_d > 1e-4 else np.array([0.0, 1.0], dtype=np.float32)
+                sd = max(1e-4, direct_d)
+            return (step_v / max(1e-4, sd)).astype(np.float32), norm_cached, True, wp_y_cached
 
-        if _NATIVE_LIB is not None and self.occ_state.flags["C_CONTIGUOUS"]:
+        if _NATIVE_LIB is not None and hasattr(_NATIVE_LIB, "ub3d_astar_tactical_step_mls") and self.occ_layers.flags["C_CONTIGUOUS"]:
             out_dir = np.zeros(2, dtype=np.float32)
             out_wp = np.zeros(2, dtype=np.float32)
             out_nr = _ctypes.c_float(0.0)
+            out_wpy = _ctypes.c_float(float(start_xyz[1]))
             out_has_wp = _ctypes.c_int(0)
-            ok_c = _NATIVE_LIB.ub3d_astar_tactical_step(
-                _u8_ptr(self.occ_state),
-                _f32_ptr(self.elev_map),
-                _f32_ptr(self.surface_map),
-                _f32_ptr(self.strategic_hazard_scar),
+            ok_c = _NATIVE_LIB.ub3d_astar_tactical_step_mls(
+                _u8_ptr(self.occ_layers),
+                _f32_ptr(self.elev_layers),
+                _f32_ptr(self.surface_layers),
+                _f32_ptr(self.scar_layers),
+                int(self.num_layers),
                 int(self.grid_n),
-                int(sz), int(sx),
-                int(gz), int(gx),
-                int(tz), int(tx),
+                int(sl), int(sz), int(sx), float(start_rel_y),
+                int(gz), int(gx), float(goal_rel_y), int(1 if enforce_goal_y else 0),
+                int(tz), int(tx), float(thr_rel_y), int(has_thr_y),
                 float(self.cell_w), float(self.cell_d),
-                float(self.wmin[0]), float(self.wmin[2]),
+                float(self.wmin[0]), float(self.wmin[1]), float(self.wmin[2]),
                 float(start_xz[0]), float(start_xz[1]),
                 float(direct[0]), float(direct[1]), float(direct_d), float(max_diag),
                 _f32_ptr(out_dir),
                 _ctypes.byref(out_nr),
                 _f32_ptr(out_wp),
+                _ctypes.byref(out_wpy),
                 _ctypes.byref(out_has_wp),
             )
             if ok_c:
                 if len(self._route_cache) >= 32:
                     self._route_cache.clear()
                 nr_val = float(out_nr.value)
-                self._route_cache[ckey] = (self._map_step_counter, out_wp.copy() if out_has_wp.value else None, nr_val)
-                return out_dir, nr_val, True
+                wpy_val = float(out_wpy.value)
+                self._route_cache[ckey] = (self._map_step_counter, out_wp.copy() if out_has_wp.value else None, nr_val, wpy_val)
+                self.last_nav_wp_y = wpy_val
+                return out_dir, nr_val, True, wpy_val
 
+        # Pure-Python Reference 3D Directed Multi-Level A* (100% parity with C++ `ub3d_astar_tactical_step_mls`)
         n = self.grid_n
         nn = n * n
-        occ_l = self.occ_state.ravel().tolist()
-        elev_l = self.elev_map.ravel().tolist()
-        surf_l = self.surface_map.ravel().tolist()
-        scar_l = self.strategic_hazard_scar.ravel().tolist()
+        L = self.num_layers
+        total_nodes = L * nn
+        occ_l = self.occ_layers.ravel().tolist()
+        elev_l = self.elev_layers.ravel().tolist()
+        surf_l = self.surface_layers.ravel().tolist()
+        scar_l = self.scar_layers.ravel().tolist()
 
         inf_c = 1e9
-        dist_l = [inf_c] * nn
-        parent_l = [-1] * nn
-        s_flat = sz * n + sx
-        g_flat = gz * n + gx
-        dist_l[s_flat] = 0.0
+        dist_l = [inf_c] * total_nodes
+        parent_l = [-1] * total_nodes
+        s_node = sl * nn + sz * n + sx
+        dist_l[s_node] = 0.0
 
         ad0 = abs(sz - gz)
         bd0 = abs(sx - gx)
         mn0 = ad0 if ad0 < bd0 else bd0
         h0 = 0.749 * (float(abs(ad0 - bd0)) + 1.414 * float(mn0))
-        pq: List[Tuple[float, float, int]] = [(h0, 0.0, s_flat)]
+        pq: List[Tuple[float, float, int]] = [(h0, 0.0, s_node)]
         nbrs = ((-1, 0, 1.0), (1, 0, 1.0), (0, -1, 1.0), (0, 1, 1.0), (-1, -1, 1.414), (-1, 1, 1.414), (1, -1, 1.414), (1, 1, 1.414))
         wall_code = int(self.WALL)
         unk_code = int(self.UNKNOWN)
+        free_code = int(self.FREE)
+        merge_tol = float(self.LAYER_MERGE_TOL_M)
+        min_head = float(self.UNDERPASS_MIN_HEADROOM_M)
 
         lof_ux, lof_uz, lof_active = 0.0, 0.0, False
         if tz >= 0:
@@ -677,88 +912,163 @@ class MultiLayerCognitiveFieldMap3D:
                 lof_uz = dz_ts / d_ts
                 lof_active = True
 
-        reached = False
+        reached_node = -1
         while pq:
-            _, c_cur, c_flat = heapq.heappop(pq)
-            if c_cur > dist_l[c_flat] + 1e-5:
+            _, c_cur, c_node = heapq.heappop(pq)
+            if c_cur > dist_l[c_node] + 1e-5:
                 continue
-            if c_flat == g_flat:
-                reached = True
-                break
-            cz = c_flat // n
-            cx = c_flat - cz * n
-            elev_c = elev_l[c_flat]
+            cl = c_node // nn
+            rem = c_node - cl * nn
+            cz = rem // n
+            cx = rem - cz * n
+            occ_c = occ_l[c_node]
+            elev_c = elev_l[c_node] if occ_c != unk_code else start_rel_y
+
+            if cz == gz and cx == gx:
+                if (not enforce_goal_y) or (occ_c == unk_code) or (abs(elev_c - goal_rel_y) <= merge_tol):
+                    reached_node = c_node
+                    break
+
             for dz, dx, base_step in nbrs:
                 nz = cz + dz
                 nx_i = cx + dx
                 if nz < 0 or nz >= n or nx_i < 0 or nx_i >= n:
                     continue
-                n_flat = nz * n + nx_i
-                occ = occ_l[n_flat]
-                if occ == wall_code and n_flat != g_flat:
-                    continue
-                dh = elev_l[n_flat] - elev_c
-                if dh > 0.62 and n_flat != g_flat:
-                    continue
-                surf = surf_l[n_flat]
-                s_pos = surf if surf > 0.0 else 0.0
-                s_neg = -surf if surf < 0.0 else 0.0
-                dh_pos = dh if dh > 0.0 else 0.0
-                step_cost = base_step * (1.0 - 0.25 * s_pos + 1.15 * s_neg + 0.65 * dh_pos + 1.35 * scar_l[n_flat])
-                if occ == unk_code:
-                    # v2.3.4: Strongly prefer visually verified FREE floor over blind detouring through UNKNOWN space
-                    step_cost += 0.85 * base_step
-                if tz >= 0:
-                    rdz = float(nz - tz)
-                    rdx = float(nx_i - tx)
-                    d2_thr = rdz * rdz + rdx * rdx
-                    if d2_thr < 49.0:
-                        step_cost += 2.6 / (1.0 + 0.28 * d2_thr)
-                    if lof_active and 2.0 < d2_thr < 196.0:
-                        proj_lof = rdx * lof_ux + rdz * lof_uz
-                        if proj_lof > 0.5:
-                            perp2 = max(0.0, d2_thr - proj_lof * proj_lof)
-                            if perp2 < 6.25:
-                                step_cost += 0.85 * base_step / (1.0 + 0.45 * perp2)
-                nc = c_cur + step_cost
-                if nc + 1e-5 < dist_l[n_flat]:
-                    dist_l[n_flat] = nc
-                    parent_l[n_flat] = c_flat
-                    ad = nz - gz if nz >= gz else gz - nz
-                    bd = nx_i - gx if nx_i >= gx else gx - nx_i
-                    mn = ad if ad < bd else bd
-                    h_val = 0.749 * (float(ad - bd if ad >= bd else bd - ad) + 1.414 * float(mn))
-                    heapq.heappush(pq, (nc + h_val, nc, n_flat))
+                cell_base = nz * n + nx_i
+                for nl in range(L):
+                    n_node = nl * nn + cell_base
+                    occ_n = occ_l[n_node]
+                    if nl > 0 and occ_n == unk_code:
+                        continue
+                    is_goal_cell = (nz == gz and nx_i == gx)
+                    elev_n = elev_l[n_node] if occ_n != unk_code else elev_c
+                    goal_h_ok = (not enforce_goal_y) or (occ_n == unk_code) or (abs(elev_n - goal_rel_y) <= merge_tol)
+                    if occ_n == wall_code and not (is_goal_cell and goal_h_ok):
+                        continue
+
+                    # Headroom clearance check when another FREE surface sits overhead
+                    if occ_n == free_code:
+                        blocked_head = False
+                        for kl in range(L):
+                            if kl == nl:
+                                continue
+                            k_node = kl * nn + cell_base
+                            if occ_l[k_node] == free_code:
+                                gap = elev_l[k_node] - elev_n
+                                if 0.35 < gap < min_head:
+                                    blocked_head = True
+                                    break
+                        if blocked_head:
+                            continue
+
+                    dh = (elev_n - elev_c) if (occ_c != unk_code and occ_n != unk_code) else 0.0
+                    drop_pen = 0.0
+                    if dh > 0.62 and not (is_goal_cell and goal_h_ok and dh <= 1.0):
+                        continue
+                    if dh < -3.80:
+                        continue
+                    if dh < -0.62:
+                        # One-way drop-down edge (bridge -> lower floor) with mild landing cost
+                        drop_pen = 0.35 + 0.18 * (-dh)
+
+                    surf = surf_l[n_node]
+                    s_pos = surf if surf > 0.0 else 0.0
+                    s_neg = -surf if surf < 0.0 else 0.0
+                    dh_pos = dh if dh > 0.0 else 0.0
+                    step_cost = base_step * (1.0 - 0.25 * s_pos + 1.15 * s_neg + 0.65 * dh_pos + 1.35 * scar_l[n_node]) + drop_pen
+                    if occ_n == unk_code:
+                        # v2.3.4: Strongly prefer visually verified FREE floor over blind detouring through UNKNOWN space
+                        step_cost += 0.85 * base_step
+                    if tz >= 0:
+                        rdz = float(nz - tz)
+                        rdx = float(nx_i - tx)
+                        d2_thr = rdz * rdz + rdx * rdx
+                        vert_sep_m = abs(elev_n - thr_rel_y) if has_thr_y else 0.0
+                        thr_layer_w = 0.25 if vert_sep_m > 1.8 else 1.0
+                        if d2_thr < 49.0:
+                            step_cost += thr_layer_w * 2.6 / (1.0 + 0.28 * d2_thr)
+                        if lof_active and thr_layer_w > 0.5 and 2.0 < d2_thr < 196.0:
+                            proj_lof = rdx * lof_ux + rdz * lof_uz
+                            if proj_lof > 0.5:
+                                perp2 = max(0.0, d2_thr - proj_lof * proj_lof)
+                                if perp2 < 6.25:
+                                    step_cost += 0.85 * base_step / (1.0 + 0.45 * perp2)
+                    nc = c_cur + step_cost
+                    if nc + 1e-5 < dist_l[n_node]:
+                        dist_l[n_node] = nc
+                        parent_l[n_node] = c_node
+                        ad = nz - gz if nz >= gz else gz - nz
+                        bd = nx_i - gx if nx_i >= gx else gx - nx_i
+                        mn = ad if ad < bd else bd
+                        h_val = 0.749 * (float(ad - bd if ad >= bd else bd - ad) + 1.414 * float(mn))
+                        heapq.heappush(pq, (nc + h_val, nc, n_node))
 
         if len(self._route_cache) >= 32:
             self._route_cache.clear()
 
-        if not reached:
-            self._route_cache[ckey] = (self._map_step_counter, None, float(np.clip(direct_d / max_diag, 0.0, 1.0)))
-            return (direct / direct_d).astype(np.float32), float(np.clip(direct_d / max_diag, 0.0, 1.0)), True
+        if reached_node < 0:
+            u_fb = (direct / max(1e-4, direct_d)).astype(np.float32) if direct_d > 1e-4 else np.array([0.0, 1.0], dtype=np.float32)
+            nr_fb = float(np.clip(direct_d / max_diag, 0.0, 1.0))
+            self._route_cache[ckey] = (self._map_step_counter, None, nr_fb, float(start_xyz[1]))
+            self.last_nav_wp_y = float(start_xyz[1])
+            return u_fb, nr_fb, True, float(start_xyz[1])
 
-        # Backtrack to lookahead waypoint ~2-3 cells ahead of start
-        path_flats: List[int] = []
-        cur_f = g_flat
-        while cur_f != s_flat and len(path_flats) < n * 2:
-            path_flats.append(cur_f)
-            pf = parent_l[cur_f]
+        path_nodes: List[int] = []
+        cur_nd = reached_node
+        while cur_nd != s_node and len(path_nodes) < n * 3:
+            path_nodes.append(cur_nd)
+            pf = parent_l[cur_nd]
             if pf < 0:
                 break
-            cur_f = pf
-        path_flats.reverse()
-        look_idx = min(len(path_flats) - 1, 2)
-        wp_flat = path_flats[look_idx]
-        wp_xz = self.cell_to_world_xz(wp_flat // n, wp_flat % n)
+            cur_nd = pf
+        path_nodes.reverse()
+        if not path_nodes:
+            u_fb = (direct / max(1e-4, direct_d)).astype(np.float32) if direct_d > 1e-4 else np.array([0.0, 1.0], dtype=np.float32)
+            self.last_nav_wp_y = float(goal_xyz[1])
+            return u_fb, float(np.clip(direct_d / max_diag, 0.0, 1.0)), True, float(goal_xyz[1])
+
+        look_idx = min(len(path_nodes) - 1, 2)
+        wp_node = path_nodes[look_idx]
+        wp_l = wp_node // nn
+        wp_rem = wp_node - wp_l * nn
+        wp_iz = wp_rem // n
+        wp_ix = wp_rem - wp_iz * n
+        wp_xz = self.cell_to_world_xz(wp_iz, wp_ix)
+        wp_rel_y = elev_l[wp_node] if occ_l[wp_node] != unk_code else start_rel_y
+        wp_world_y = float(self.wmin[1]) + float(wp_rel_y)
+
         step_v = wp_xz - start_xz
         sd = float(np.linalg.norm(step_v))
         if sd < 1e-4:
-            step_v = direct
-            sd = direct_d
-        route_len_m = float(len(path_flats)) * 0.5 * (self.cell_w + self.cell_d)
+            step_v = direct if direct_d > 1e-4 else np.array([0.0, 1.0], dtype=np.float32)
+            sd = max(1e-4, direct_d)
+        route_len_m = float(len(path_nodes)) * 0.5 * (self.cell_w + self.cell_d)
         norm_route = float(np.clip(route_len_m / max_diag, 0.0, 1.0))
-        self._route_cache[ckey] = (self._map_step_counter, wp_xz, norm_route)
-        return (step_v / max(1e-4, sd)).astype(np.float32), norm_route, True
+        self._route_cache[ckey] = (self._map_step_counter, wp_xz, norm_route, wp_world_y)
+        self.last_nav_wp_y = wp_world_y
+        return (step_v / max(1e-4, sd)).astype(np.float32), norm_route, True, wp_world_y
+
+    def find_tactical_next_step(
+        self,
+        start_xz: np.ndarray,
+        goal_xz: np.ndarray,
+        threat_xz: Optional[np.ndarray] = None,
+        start_y: Optional[float] = None,
+        goal_y: Optional[float] = None,
+        threat_y: Optional[float] = None,
+    ) -> Tuple[np.ndarray, float, bool]:
+        """Backward-compatible wrapper delegating to `find_tactical_next_step_3d`."""
+        sy_w = float(start_y) if start_y is not None else (float(self.wmin[1]) + self._last_ego_rel_y)
+        gy_w = float(goal_y) if goal_y is not None else sy_w
+        s3 = np.array([float(start_xz[0]), sy_w, float(start_xz[1])], dtype=np.float32)
+        g3 = np.array([float(goal_xz[0]), gy_w, float(goal_xz[1])], dtype=np.float32)
+        t3 = (
+            np.array([float(threat_xz[0]), float(threat_y) if threat_y is not None else sy_w, float(threat_xz[1])], dtype=np.float32)
+            if threat_xz is not None
+            else None
+        )
+        u, nr, ok, _ = self.find_tactical_next_step_3d(s3, g3, threat_xyz=t3, enforce_goal_y=(goal_y is not None))
+        return u, nr, ok
 
     def find_flank_detour_next_step(
         self,
@@ -766,31 +1076,28 @@ class MultiLayerCognitiveFieldMap3D:
         goal_xz: np.ndarray,
         direct_dir_xz: np.ndarray,
         threat_xz: Optional[np.ndarray] = None,
+        start_y: Optional[float] = None,
+        goal_y: Optional[float] = None,
+        threat_y: Optional[float] = None,
     ) -> Tuple[np.ndarray, float, bool]:
         """
-        Compute a genuine off-axis Wing / Flank Detour step (`M3` candidate) distinct from `M0`:
-          - Within `4.0m` of `goal_xz`, smoothly converges into the goal at a shallow flank angle
-            so the agent never circles or runs past an open objective/pedestal.
-          - Beyond `4.0m`, selects between Left-Wing and Right-Wing tactical waypoints based on
-            threat separation, death-scar avoidance, friendly ink share, and strategic lane weights,
-            with short-term hysteresis (`_committed_flank_side`) preventing left-right oscillation.
-        Returns `(unit_flank_dir_xz, norm_dist, already_on_wing)`.
+        Compute a genuine off-axis Wing / Flank Detour step (`M3` candidate) on the 3D MLS map.
         """
         to_goal = goal_xz - start_xz
         d_goal = float(np.linalg.norm(to_goal))
         max_diag = float(math.hypot(float(self.span[0]), float(self.span[2])))
         u_dir = (direct_dir_xz / max(1e-4, float(np.linalg.norm(direct_dir_xz)))).astype(np.float32)
+        ego_rel_y = self._to_rel_y(start_y)
 
-        if d_goal <= 3.6:
+        if d_goal <= 3.6 and (goal_y is None or abs(self._to_rel_y(goal_y) - ego_rel_y) <= self.LAYER_MERGE_TOL_M):
             side_sign = float(self._committed_flank_side) if self._committed_flank_side != 0 else -1.0
             perp = np.array([-u_dir[1] * side_sign, u_dir[0] * side_sign], dtype=np.float32)
             conv = 0.86 * (to_goal / max(1e-4, d_goal)) + 0.14 * perp
             cn = float(np.linalg.norm(conv))
             return (conv / max(1e-4, cn)).astype(np.float32), float(np.clip(d_goal / max_diag, 0.0, 1.0)), True
 
-        # Proportional target/obstacle-relative flank offset (2.8m..4.5m around ego->goal line, NEVER hardcoded stadium rim ±8.16m!)
         u_goal = (to_goal / max(1e-4, d_goal)).astype(np.float32)
-        perp_g = np.array([-u_goal[1], u_goal[0]], dtype=np.float32)  # Left of ego->goal axis
+        perp_g = np.array([-u_goal[1], u_goal[0]], dtype=np.float32)
         lat_off = float(np.clip(0.34 * d_goal, 2.8, 4.5))
 
         if threat_xz is not None:
@@ -812,16 +1119,17 @@ class MultiLayerCognitiveFieldMap3D:
             cx_w = float(np.clip(wx, float(self.wmin[0]) + margin_x, float(self.wmax[0]) - margin_x))
             cz_w = float(np.clip(wz, float(self.wmin[2]) + margin_z, float(self.wmax[2]) - margin_z))
             iz0, ix0 = self.world_to_cell(cx_w, cz_w)
-            best_iz, best_ix = iz0, ix0
-            if int(self.occ_state[iz0, ix0]) == self.WALL:
-                # First try stepping further laterally past wide cover/baffle edges before radial fallback
+            l0 = self.resolve_layer_for_height(iz0, ix0, ego_rel_y)
+            best_iz, best_ix, best_l = iz0, ix0, l0
+            if int(self.occ_layers[l0, iz0, ix0]) == self.WALL:
                 found = False
                 for step_m in (1.0, 2.0, 3.0):
                     tx = float(np.clip(cx_w + float(push_perp[0]) * step_m, float(self.wmin[0]) + margin_x, float(self.wmax[0]) - margin_x))
                     tz = float(np.clip(cz_w + float(push_perp[1]) * step_m, float(self.wmin[2]) + margin_z, float(self.wmax[2]) - margin_z))
                     jz, jx = self.world_to_cell(tx, tz)
-                    if int(self.occ_state[jz, jx]) != self.WALL:
-                        best_iz, best_ix = jz, jx
+                    jl = self.resolve_layer_for_height(jz, jx, ego_rel_y)
+                    if int(self.occ_layers[jl, jz, jx]) != self.WALL:
+                        best_iz, best_ix, best_l = jz, jx, jl
                         found = True
                         break
                 for r_c in range(1, 5):
@@ -830,18 +1138,20 @@ class MultiLayerCognitiveFieldMap3D:
                     for oz in range(-r_c, r_c + 1):
                         for ox in range(-r_c, r_c + 1):
                             jz, jx = iz0 + oz, ix0 + ox
-                            if 0 <= jz < self.grid_n and 0 <= jx < self.grid_n and int(self.occ_state[jz, jx]) != self.WALL:
-                                best_iz, best_ix = jz, jx
-                                found = True
-                                break
+                            if 0 <= jz < self.grid_n and 0 <= jx < self.grid_n:
+                                jl = self.resolve_layer_for_height(jz, jx, ego_rel_y)
+                                if int(self.occ_layers[jl, jz, jx]) != self.WALL:
+                                    best_iz, best_ix, best_l = jz, jx, jl
+                                    found = True
+                                    break
                         if found:
                             break
             z0 = max(0, best_iz - 2)
             z1 = min(self.grid_n, best_iz + 3)
             x0 = max(0, best_ix - 2)
             x1 = min(self.grid_n, best_ix + 3)
-            loc_surf = float(np.mean(self.surface_map[z0:z1, x0:x1]))
-            loc_scar = float(np.mean(self.strategic_hazard_scar[z0:z1, x0:x1]))
+            loc_surf = float(np.mean(self.surface_layers[best_l, z0:z1, x0:x1]))
+            loc_scar = float(np.mean(self.scar_layers[best_l, z0:z1, x0:x1]))
             return self.cell_to_world_xz(best_iz, best_ix), loc_surf, loc_scar
 
         wp_l, surf_l, scar_l = _snap_open_wp(float(raw_l[0]), float(raw_l[1]), perp_g)
@@ -880,22 +1190,36 @@ class MultiLayerCognitiveFieldMap3D:
         wp_best = wp_l if chosen_side < 0 else wp_r
         already_on_wing = float(np.linalg.norm(wp_best - start_xz)) <= 3.0
         nav_tgt = goal_xz if already_on_wing else wp_best
-        step_dir, norm_d, _ = self.find_tactical_next_step(start_xz, nav_tgt, threat_xz=threat_xz)
+        nav_y = goal_y if already_on_wing else None
+        step_dir, norm_d, _ = self.find_tactical_next_step(
+            start_xz, nav_tgt, threat_xz=threat_xz, start_y=start_y, goal_y=nav_y, threat_y=threat_y
+        )
         return step_dir, norm_d, already_on_wing
 
-    def directional_clearance_and_surface(self, ego_xz: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    def directional_clearance_and_surface(
+        self,
+        ego_xz: np.ndarray,
+        ego_y: Optional[float] = None,
+    ) -> Tuple[np.ndarray, np.ndarray]:
         """
-        Compute `[N(+Z), E(+X), S(-Z), W(-X)]` structural clearance in `[0,1]` and medium-range
-        corridor surface advantage in `[0,1]` (blending immediate foot turf + 7m lane lookahead so
-        `D3QN` / `RSSM` perceive enemy-ink blockades along each route without tensor shape changes).
+        Compute `[N(+Z), E(+X), S(-Z), W(-X)]` structural clearance & corridor surface advantage
+        strictly following walkable elevation continuity from the agent's current 3D surface layer!
         """
         cz, cx = self.world_to_cell(float(ego_xz[0]), float(ego_xz[1]))
-        if _NATIVE_LIB is not None and self.occ_state.flags["C_CONTIGUOUS"]:
+        ego_rel_y = self._to_rel_y(ego_y)
+        cl = self.resolve_layer_for_height(cz, cx, ego_rel_y)
+
+        if _NATIVE_LIB is not None and hasattr(_NATIVE_LIB, "ub3d_directional_clearance_and_surface_mls") and self.occ_layers.flags["C_CONTIGUOUS"]:
             clr = np.ones(4, dtype=np.float32)
             surf_adv = np.full(4, 0.5, dtype=np.float32)
-            _NATIVE_LIB.ub3d_directional_clearance_and_surface(
-                _u8_ptr(self.occ_state), _f32_ptr(self.surface_map),
-                int(self.grid_n), int(cz), int(cx), _f32_ptr(clr), _f32_ptr(surf_adv),
+            _NATIVE_LIB.ub3d_directional_clearance_and_surface_mls(
+                _u8_ptr(self.occ_layers),
+                _f32_ptr(self.elev_layers),
+                _f32_ptr(self.surface_layers),
+                int(self.num_layers),
+                int(self.grid_n),
+                int(cl), int(cz), int(cx), float(ego_rel_y),
+                _f32_ptr(clr), _f32_ptr(surf_adv),
             )
             return clr, surf_adv
 
@@ -904,31 +1228,43 @@ class MultiLayerCognitiveFieldMap3D:
         surf_adv = np.full(4, 0.5, dtype=np.float32)
         near_steps = 6
         corridor_steps = 11
+        start_elev = float(self.elev_layers[cl, cz, cx]) if int(self.occ_layers[cl, cz, cx]) != self.UNKNOWN else ego_rel_y
+
         for di, (dz, dx) in enumerate(dirs_4):
             pz, px = -dx, dz
             free_steps = 0
             near_acc: List[float] = []
             far_acc: List[float] = []
             blocked_center = False
+            cur_e = start_elev
             for k in range(1, corridor_steps + 1):
                 nz, nx_i = cz + dz * k, cx + dx * k
                 if not (0 <= nz < self.grid_n and 0 <= nx_i < self.grid_n):
                     break
-                if int(self.occ_state[nz, nx_i]) == self.WALL:
+                nl = self.resolve_layer_for_height(nz, nx_i, cur_e)
+                occ_n = int(self.occ_layers[nl, nz, nx_i])
+                if occ_n == self.WALL:
                     blocked_center = True
                     break
+                if occ_n == self.FREE:
+                    en = float(self.elev_layers[nl, nz, nx_i])
+                    if (en - cur_e) > self.MAX_STEP_UP_M or (not self.has_headroom_at(nl, nz, nx_i)):
+                        blocked_center = True
+                        break
+                    cur_e = en
                 if k <= near_steps:
                     free_steps += 1
-                    near_acc.append(0.5 * (float(self.surface_map[nz, nx_i]) + 1.0))
+                    near_acc.append(0.5 * (float(self.surface_layers[nl, nz, nx_i]) + 1.0))
                 else:
-                    # 3-cell wide corridor sample at medium range (~4m..7.5m)
-                    s_sum = 0.5 * (float(self.surface_map[nz, nx_i]) + 1.0)
+                    s_sum = 0.5 * (float(self.surface_layers[nl, nz, nx_i]) + 1.0)
                     s_cnt = 1
                     for lat in (-1, 1):
                         lz_i, lx_i = nz + pz * lat, nx_i + px * lat
-                        if 0 <= lz_i < self.grid_n and 0 <= lx_i < self.grid_n and int(self.occ_state[lz_i, lx_i]) != self.WALL:
-                            s_sum += 0.5 * (float(self.surface_map[lz_i, lx_i]) + 1.0)
-                            s_cnt += 1
+                        if 0 <= lz_i < self.grid_n and 0 <= lx_i < self.grid_n:
+                            ll = self.resolve_layer_for_height(lz_i, lx_i, cur_e)
+                            if int(self.occ_layers[ll, lz_i, lx_i]) != self.WALL:
+                                s_sum += 0.5 * (float(self.surface_layers[ll, lz_i, lx_i]) + 1.0)
+                                s_cnt += 1
                     far_acc.append(s_sum / float(s_cnt))
             clr[di] = float(free_steps) / float(near_steps)
             if near_acc and far_acc:
@@ -937,17 +1273,82 @@ class MultiLayerCognitiveFieldMap3D:
                 surf_adv[di] = float(np.clip(np.mean(near_acc) * (0.92 if blocked_center else 1.0), 0.0, 1.0))
         return clr, surf_adv
 
+    def has_clear_line_of_fire_3d(
+        self,
+        start_xyz: np.ndarray,
+        target_xyz: np.ndarray,
+        target_clearance_m: float = 0.95,
+    ) -> bool:
+        """
+        True 3D 1st-person POMDP line-of-fire check on the MLS map:
+          1. Rejects vertical WALL hits whose height band `[elev - 0.25, elev + 1.85]` intercepts the 3D ray.
+          2. Rejects rays that pierce a solid bridge deck slab (`FREE` layer crossed between `prev_y` and `cur_y`)!
+        """
+        s_vec = np.asarray(start_xyz, dtype=np.float32)
+        t_vec = np.asarray(target_xyz, dtype=np.float32)
+        # Eye/muzzle offset (+0.85m above foot height) so ground-to-ground rays clear the floor cleanly
+        s_eye = np.array([float(s_vec[0]), float(s_vec[1]) + 0.85, float(s_vec[2])], dtype=np.float32)
+        t_mid = np.array([float(t_vec[0]), float(t_vec[1]) + 0.65, float(t_vec[2])], dtype=np.float32)
+        delta = t_mid - s_eye
+        dist = float(np.linalg.norm(delta))
+        check_d = dist - max(0.35, float(target_clearance_m))
+        if check_d <= 0.30 or dist <= 1e-4:
+            return True
+        u = delta / dist
+        n_steps = max(1, int(math.ceil(check_d / 0.38)))
+        step_m = check_d / float(n_steps)
+        s_eye_rel_y = float(s_eye[1]) - float(self.wmin[1])
+        t_mid_rel_y = float(t_mid[1]) - float(self.wmin[1])
+        prev_rel_y = s_eye_rel_y
+        for k in range(1, n_steps + 1):
+            s = min(check_d, float(k) * step_m)
+            px = float(s_eye[0]) + float(u[0]) * s
+            py_rel = s_eye_rel_y + float(u[1]) * s
+            pz = float(s_eye[2]) + float(u[2]) * s
+            if s >= 0.28:
+                iz, ix = self.world_to_cell(px, pz)
+                y_lo = min(prev_rel_y, py_rel)
+                y_hi = max(prev_rel_y, py_rel)
+                for l_idx in range(self.num_layers):
+                    occ = int(self.occ_layers[l_idx, iz, ix])
+                    if occ == self.UNKNOWN:
+                        continue
+                    el = float(self.elev_layers[l_idx, iz, ix])
+                    if occ == self.WALL:
+                        if (el - self.WALL_BAND_BELOW_M) <= py_rel <= (el + 1.85):
+                            return False
+                    elif occ == self.FREE:
+                        # Horizontal bridge-deck slab intersection (slab thickness [el - 0.32, el + 0.06])
+                        slab_bot = el - 0.32
+                        slab_top = el + 0.06
+                        if y_lo <= slab_top and y_hi >= slab_bot:
+                            # Block if the ray crosses from below the deck to above it (or vice versa),
+                            # or grazes an elevated deck slab in mid-air!
+                            crosses_slab = (s_eye_rel_y < slab_bot and t_mid_rel_y > slab_top) or (
+                                s_eye_rel_y > slab_top and t_mid_rel_y < slab_bot
+                            )
+                            is_intervening_deck = (
+                                abs(el - (float(s_vec[1]) - float(self.wmin[1]))) > 0.45
+                                and abs(el - (float(t_vec[1]) - float(self.wmin[1]))) > 0.45
+                            )
+                            if crosses_slab or is_intervening_deck:
+                                return False
+            prev_rel_y = py_rel
+        return True
+
     def has_clear_line_of_fire(
         self,
         start_xz: np.ndarray,
         target_xz: np.ndarray,
         target_clearance_m: float = 0.95,
+        start_y: Optional[float] = None,
+        target_y: Optional[float] = None,
     ) -> bool:
-        """
-        Strictly 1st-person POMDP check on remembered `occ_state`: returns `False` if any observed
-        `WALL` cell lies along the line of fire between `start_xz` and `target_xz` (excluding the
-        target's own bounding radius `target_clearance_m`). Zero ground-truth wallhacks!
-        """
+        """Backward-compatible wrapper supporting both 2D `(xz)` and full 3D `(start_y, target_y)` LOF checks."""
+        if start_y is not None and target_y is not None:
+            s3 = np.array([float(start_xz[0]), float(start_y), float(start_xz[1])], dtype=np.float32)
+            t3 = np.array([float(target_xz[0]), float(target_y), float(target_xz[1])], dtype=np.float32)
+            return self.has_clear_line_of_fire_3d(s3, t3, target_clearance_m=target_clearance_m)
         dx = float(target_xz[0] - start_xz[0])
         dz = float(target_xz[1] - start_xz[1])
         dist = math.hypot(dx, dz)
@@ -956,6 +1357,7 @@ class MultiLayerCognitiveFieldMap3D:
             return True
         ux = dx / dist
         uz = dz / dist
+        rel_y = self._to_rel_y(start_y)
         n_steps = max(1, int(math.ceil(check_d / 0.38)))
         step_m = check_d / float(n_steps)
         for k in range(1, n_steps + 1):
@@ -963,16 +1365,13 @@ class MultiLayerCognitiveFieldMap3D:
             if s < 0.28:
                 continue
             iz, ix = self.world_to_cell(float(start_xz[0]) + ux * s, float(start_xz[1]) + uz * s)
-            if int(self.occ_state[iz, ix]) == self.WALL:
+            l_idx = self.resolve_layer_for_height(iz, ix, rel_y)
+            if int(self.occ_layers[l_idx, iz, ix]) == self.WALL:
                 return False
         return True
 
-    def _slide_step_around_observed_wall(self, ego_xz: np.ndarray, target_xz: np.ndarray) -> np.ndarray:
-        """
-        If `ego_xz -> target_xz` crosses an observed `WALL` cell in `occ_state` (e.g. a 1.1m-thick
-        baffle wall where `target_xz` lands in open space on the far side), deflect the step laterally
-        along the clearer wall tangent so `CharacterController` never rams head-on into solid cover.
-        """
+    def _slide_step_around_observed_wall(self, ego_xz: np.ndarray, target_xz: np.ndarray, ego_y: Optional[float] = None) -> np.ndarray:
+        """Layer-aware wall tangent deflection so agents never ram head-on into solid cover on their active layer."""
         dx = float(target_xz[0] - ego_xz[0])
         dz = float(target_xz[1] - ego_xz[1])
         dist = math.hypot(dx, dz)
@@ -980,18 +1379,19 @@ class MultiLayerCognitiveFieldMap3D:
             return target_xz
         ux = dx / dist
         uz = dz / dist
+        ego_rel_y = self._to_rel_y(ego_y)
         hit_wall = False
         n_steps = max(1, int(math.ceil(dist / 0.35)))
         for k in range(1, n_steps + 1):
             s = float(k) * (dist / float(n_steps))
             iz, ix = self.world_to_cell(float(ego_xz[0]) + ux * s, float(ego_xz[1]) + uz * s)
-            if int(self.occ_state[iz, ix]) == self.WALL:
+            l_i = self.resolve_layer_for_height(iz, ix, ego_rel_y)
+            if int(self.occ_layers[l_i, iz, ix]) == self.WALL:
                 hit_wall = True
                 break
         if not hit_wall:
             return target_xz
 
-        # Evaluate left `(-uz, ux)` vs right `(uz, -ux)` lateral slide clearance on observed `occ_state`
         slide_len = max(1.15, dist)
         tang_l = np.array([-uz, ux], dtype=np.float32)
         tang_r = np.array([uz, -ux], dtype=np.float32)
@@ -1005,11 +1405,12 @@ class MultiLayerCognitiveFieldMap3D:
                     sc -= 1.5
                     continue
                 jz, jx = self.world_to_cell(px, pz)
-                occ_v = int(self.occ_state[jz, jx])
+                jl = self.resolve_layer_for_height(jz, jx, ego_rel_y)
+                occ_v = int(self.occ_layers[jl, jz, jx])
                 if occ_v == self.WALL:
                     sc -= 2.0
                 else:
-                    sc += 1.0 + 0.25 * float(self.surface_map[jz, jx])
+                    sc += 1.0 + 0.25 * float(self.surface_layers[jl, jz, jx])
             return sc
 
         sc_l = _free_score(tang_l) + (0.15 if self._committed_flank_side < 0 else 0.0)
@@ -1023,12 +1424,16 @@ class MultiLayerCognitiveFieldMap3D:
             self.wmax[[0, 2]] - 0.65,
         )
 
-    def smooth_local_step(self, ego_xz: np.ndarray, desired_xz: np.ndarray) -> np.ndarray:
-        """Apply soft wall-clearance repulsion so proposed candidate targets never jam into obstacle corners."""
-        if _NATIVE_LIB is not None and self.occ_state.flags["C_CONTIGUOUS"]:
+    def smooth_local_step(self, ego_xz: np.ndarray, desired_xz: np.ndarray, ego_y: Optional[float] = None) -> np.ndarray:
+        """Apply layer-aware soft wall-clearance repulsion so candidates never jam into cover corners."""
+        ego_rel_y = self._to_rel_y(ego_y)
+        iz_e, ix_e = self.world_to_cell(float(ego_xz[0]), float(ego_xz[1]))
+        el_idx = self.resolve_layer_for_height(iz_e, ix_e, ego_rel_y)
+        occ_slice = self.occ_layers[el_idx]
+        if _NATIVE_LIB is not None and occ_slice.flags["C_CONTIGUOUS"]:
             out_xz = np.zeros(2, dtype=np.float32)
             _NATIVE_LIB.ub3d_smooth_local_step(
-                _u8_ptr(self.occ_state), int(self.grid_n),
+                _u8_ptr(occ_slice), int(self.grid_n),
                 float(self.cell_w), float(self.cell_d),
                 float(self.wmin[0]), float(self.wmin[2]),
                 float(self.wmax[0]), float(self.wmax[2]),
@@ -1036,7 +1441,7 @@ class MultiLayerCognitiveFieldMap3D:
                 float(desired_xz[0]), float(desired_xz[1]),
                 _f32_ptr(out_xz),
             )
-            return self._slide_step_around_observed_wall(ego_xz, out_xz)
+            return self._slide_step_around_observed_wall(ego_xz, out_xz, ego_y=ego_y)
 
         out_xz = np.clip(
             np.asarray(desired_xz, dtype=np.float32).copy(),
@@ -1048,28 +1453,31 @@ class MultiLayerCognitiveFieldMap3D:
         for dz in (-1, 0, 1):
             for dx in (-1, 0, 1):
                 jz, jx = iz + dz, ix + dx
-                if 0 <= jz < self.grid_n and 0 <= jx < self.grid_n and int(self.occ_state[jz, jx]) == self.WALL:
-                    wc = self.cell_to_world_xz(jz, jx)
-                    diff = out_xz - wc
-                    d = float(np.linalg.norm(diff))
-                    min_clear = 0.75 * max(self.cell_w, self.cell_d) + 0.40
-                    if d < min_clear:
-                        push = (diff / max(1e-4, d)) if d > 1e-4 else (ego_xz - wc) / max(1e-4, float(np.linalg.norm(ego_xz - wc)))
-                        repulse += push * (min_clear - d)
+                if 0 <= jz < self.grid_n and 0 <= jx < self.grid_n:
+                    jl = self.resolve_layer_for_height(jz, jx, ego_rel_y)
+                    if int(self.occ_layers[jl, jz, jx]) == self.WALL:
+                        wc = self.cell_to_world_xz(jz, jx)
+                        diff = out_xz - wc
+                        d = float(np.linalg.norm(diff))
+                        min_clear = 0.75 * max(self.cell_w, self.cell_d) + 0.40
+                        if d < min_clear:
+                            push = (diff / max(1e-4, d)) if d > 1e-4 else (ego_xz - wc) / max(1e-4, float(np.linalg.norm(ego_xz - wc)))
+                            repulse += push * (min_clear - d)
         out_xz = np.clip(out_xz + repulse, self.wmin[[0, 2]] + 0.65, self.wmax[[0, 2]] - 0.65)
-        return self._slide_step_around_observed_wall(ego_xz, out_xz)
+        return self._slide_step_around_observed_wall(ego_xz, out_xz, ego_y=ego_y)
 
     def export_bus_arrays(self) -> Tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Export active ego-height slice (or Layer 0) into the 48x48 SHM telemetry bus."""
         occ_u8 = np.zeros((FIELD_MAP_MAX_N, FIELD_MAP_MAX_N), dtype=np.uint8)
         surf_i8 = np.zeros((FIELD_MAP_MAX_N, FIELD_MAP_MAX_N), dtype=np.int8)
         elev_i8 = np.zeros((FIELD_MAP_MAX_N, FIELD_MAP_MAX_N), dtype=np.int8)
         vis_f16 = np.zeros((FIELD_MAP_MAX_N, FIELD_MAP_MAX_N), dtype=np.float16)
 
         n = self.grid_n
-        occ_u8[:n, :n] = self.occ_state
-        surf_i8[:n, :n] = np.clip(np.rint(self.surface_map * 100.0), -100, 100).astype(np.int8)
-        elev_i8[:n, :n] = np.clip(np.rint(self.elev_map * 25.0), -100, 100).astype(np.int8)
-        vis_f16[:n, :n] = self.visit_freshness.astype(np.float16)
+        occ_u8[:n, :n] = self.occ_layers[0]
+        surf_i8[:n, :n] = np.clip(np.rint(self.surface_layers[0] * 100.0), -100, 100).astype(np.int8)
+        elev_i8[:n, :n] = np.clip(np.rint(self.elev_layers[0] * 25.0), -100, 100).astype(np.int8)
+        vis_f16[:n, :n] = self.visit_layers[0].astype(np.float16)
         return n, occ_u8, surf_i8, elev_i8, vis_f16
 
 
@@ -1178,15 +1586,33 @@ class EntorhinalHippocampal3DEngineV2:
             else:
                 merged_anchors[int(eid)] = clean_pos
 
-        if prev_entry is not None and int(prev_entry.get("explored_cells", 0)) > int(schema.get("explored_cells", 0)):
-            # Union newly discovered FREE/WALL cells into the existing bank entry without losing prior coverage
-            old_occ = prev_entry["occ_state"]
-            new_occ = schema["occ_state"]
-            keep_old = (new_occ == MultiLayerCognitiveFieldMap3D.UNKNOWN) & (old_occ != MultiLayerCognitiveFieldMap3D.UNKNOWN)
-            schema["occ_state"] = np.where(keep_old, old_occ, new_occ)
-            schema["wall_score"] = np.where(keep_old, prev_entry["wall_score"], schema["wall_score"])
-            schema["elev_map"] = np.where(keep_old, prev_entry["elev_map"], schema["elev_map"])
-            schema["explored_cells"] = int(np.sum(schema["occ_state"] != MultiLayerCognitiveFieldMap3D.UNKNOWN))
+        if prev_entry is not None and int(prev_entry.get("explored_cells", 0)) > 0:
+            # Union newly discovered FREE/WALL cells across ALL 3D surface layers without losing prior coverage
+            if "occ_layers" in prev_entry and "occ_layers" in schema and prev_entry["occ_layers"].shape == schema["occ_layers"].shape:
+                old_occ_l = prev_entry["occ_layers"]
+                new_occ_l = schema["occ_layers"]
+                keep_old_l = (new_occ_l == MultiLayerCognitiveFieldMap3D.UNKNOWN) & (old_occ_l != MultiLayerCognitiveFieldMap3D.UNKNOWN)
+                schema["occ_layers"] = np.where(keep_old_l, old_occ_l, new_occ_l)
+                schema["wall_layers"] = np.where(keep_old_l, prev_entry["wall_layers"], schema["wall_layers"])
+                schema["elev_layers"] = np.where(keep_old_l, prev_entry["elev_layers"], schema["elev_layers"])
+                schema["occ_state"] = schema["occ_layers"][0].copy()
+                schema["wall_score"] = schema["wall_layers"][0].copy()
+                schema["elev_map"] = schema["elev_layers"][0].copy()
+                schema["explored_cells"] = int(np.sum(schema["occ_layers"] != MultiLayerCognitiveFieldMap3D.UNKNOWN))
+            elif int(prev_entry.get("explored_cells", 0)) > int(schema.get("explored_cells", 0)):
+                old_occ = prev_entry["occ_state"]
+                new_occ = schema["occ_state"]
+                keep_old = (new_occ == MultiLayerCognitiveFieldMap3D.UNKNOWN) & (old_occ != MultiLayerCognitiveFieldMap3D.UNKNOWN)
+                schema["occ_state"] = np.where(keep_old, old_occ, new_occ)
+                schema["wall_score"] = np.where(keep_old, prev_entry["wall_score"], schema["wall_score"])
+                schema["elev_map"] = np.where(keep_old, prev_entry["elev_map"], schema["elev_map"])
+                if "occ_layers" in schema:
+                    schema["occ_layers"][0] = schema["occ_state"]
+                    schema["wall_layers"][0] = schema["wall_score"]
+                    schema["elev_layers"][0] = schema["elev_map"]
+                    schema["explored_cells"] = int(np.sum(schema["occ_layers"] != MultiLayerCognitiveFieldMap3D.UNKNOWN))
+                else:
+                    schema["explored_cells"] = int(np.sum(schema["occ_state"] != MultiLayerCognitiveFieldMap3D.UNKNOWN))
 
         schema["landmark_anchors"] = merged_anchors
         if self.current_stage_id in self.stage_schema_bank:
@@ -1512,8 +1938,9 @@ class EntorhinalHippocampal3DEngineV2:
                                 self.volumetric_fog[jx, :, jz] = np.minimum(1.0, self.volumetric_fog[jx, :, jz] + fog_boost * w_ker)
                     if topdown_goal_mode in (GOAL_MODE_EVADE_REGROUP, GOAL_MODE_STEALTH_FLANK) and float(world_rec["hazard_level"]) >= 0.25:
                         iz_c, ix_c = self.field_map.world_to_cell(float(foc_p[0]), float(foc_p[2]))
-                        self.field_map.strategic_hazard_scar[iz_c, ix_c] = min(
-                            1.4, float(self.field_map.strategic_hazard_scar[iz_c, ix_c]) + 0.15 * td_vigilance * min(1.0, float(dt) * 15.0)
+                        lc_f = self.field_map.resolve_layer_for_height(iz_c, ix_c, self.field_map._to_rel_y(float(foc_p[1])))
+                        self.field_map.scar_layers[lc_f, iz_c, ix_c] = min(
+                            1.4, float(self.field_map.scar_layers[lc_f, iz_c, ix_c]) + 0.15 * td_vigilance * min(1.0, float(dt) * 15.0)
                         )
 
         for step_r in (1.5, 3.5, 6.0, 9.0):
@@ -1651,7 +2078,9 @@ class EntorhinalHippocampal3DEngineV2:
                 saccade_hold = 1
 
             if self.scan_hold_ticks <= 0:
-                fr_dir, _, _ = self.field_map.find_best_frontier_or_turf_target(self.believed_pos[[0, 2]])
+                fr_dir, _, _ = self.field_map.find_best_frontier_or_turf_target(
+                    self.believed_pos[[0, 2]], ego_y=float(self.believed_pos[1])
+                )
                 td_off_xz = np.zeros(2, dtype=np.float32)
                 if topdown_focus_xyz is not None and float(np.linalg.norm(topdown_focus_xyz)) > 1e-4:
                     raw_off = np.asarray(topdown_focus_xyz[[0, 2]], dtype=np.float32) - self.believed_pos[[0, 2]]
@@ -1753,17 +2182,19 @@ def compute_universal_memory_compass(
       - `[20:24]`: `[surf_N, surf_E, surf_S, surf_W]` directional friendly surface share in `[0, 1]`
     """
     mc = np.zeros(MEM_COMPASS_DIM, dtype=np.float32)
-    ego_xz = np.asarray(believed_pos[[0, 2]], dtype=np.float32)
+    ego_xyz = np.asarray(believed_pos, dtype=np.float32)
+    ego_xz = np.asarray(ego_xyz[[0, 2]], dtype=np.float32)
+    ego_y = float(ego_xyz[1])
     carrying = is_carrying_primary_objective(proprio)
     max_diag = float(math.hypot(float(field_map.span[0]), float(field_map.span[2])))
 
-    best_threat_xz: Optional[np.ndarray] = None
+    best_threat_xyz: Optional[np.ndarray] = None
     best_threat_score = -1.0
-    best_cover_xz: Optional[np.ndarray] = None
+    best_cover_xyz: Optional[np.ndarray] = None
     best_cover_d = 999.0
-    obj_xz: Optional[np.ndarray] = None
-    atk_goal_xz: Optional[np.ndarray] = None
-    enemy_carrier_xz: Optional[np.ndarray] = None
+    obj_xyz: Optional[np.ndarray] = None
+    atk_goal_xyz: Optional[np.ndarray] = None
+    enemy_carrier_xyz: Optional[np.ndarray] = None
 
     n_ent = min(MAX_ENTITIES, int(believed_count))
     for i in range(n_ent):
@@ -1772,59 +2203,68 @@ def compute_universal_memory_compass(
         conf = float(ent[9])
         if conf <= 0.05:
             continue
-        exz = ent[[1, 3]]
-        d_m = float(np.linalg.norm(exz - ego_xz))
+        exyz = ent[1:4]
+        d_m = float(np.linalg.norm(exyz - ego_xyz))
 
         if SemanticTag.is_hostile(tag):
             prio_mult = 2.4 if SemanticTag.is_area_hazard(tag) else (1.6 if SemanticTag.is_high_priority_threat(tag) else 1.0)
             prio = prio_mult * conf / (1.0 + 0.18 * d_m)
             if prio > best_threat_score:
                 best_threat_score = prio
-                best_threat_xz = exz.copy()
+                best_threat_xyz = exyz.copy()
             if SemanticTag.is_enemy_carrier_or_shot(tag) and ent[7] >= 0.60:
-                enemy_carrier_xz = exz.copy()
+                enemy_carrier_xyz = exyz.copy()
         elif SemanticTag.is_cover_or_refuge(tag):
             if d_m < best_cover_d:
                 best_cover_d = d_m
-                best_cover_xz = exz.copy()
+                best_cover_xyz = exyz.copy()
         elif SemanticTag.is_primary_objective(tag):
-            obj_xz = exz.copy()
+            obj_xyz = exyz.copy()
         elif SemanticTag.is_attack_goal(tag):
-            atk_goal_xz = exz.copy()
+            atk_goal_xyz = exyz.copy()
 
     # [12:16] Threat vector
-    if best_threat_xz is not None:
-        tv = best_threat_xz - ego_xz
+    if best_threat_xyz is not None:
+        tv = best_threat_xyz[[0, 2]] - ego_xz
         td = float(np.linalg.norm(tv))
         if td > 1e-4:
             mc[MC_THR_DX : MC_THR_DZ + 1] = tv / td
         mc[MC_THR_DIST] = float(np.clip(td / max_diag, 0.0, 1.0))
         mc[MC_THR_VALID] = 1.0
 
-    # [0:4] Active Primary Goal Dijkstra route vector
-    active_goal_xz = atk_goal_xz if carrying else (enemy_carrier_xz if enemy_carrier_xz is not None else obj_xz)
-    if active_goal_xz is not None:
-        g_dir, g_nd, g_ok = field_map.find_tactical_next_step(ego_xz, active_goal_xz, threat_xz=best_threat_xz)
+    # [0:4] Active Primary Goal 3D Multi-Level A* route vector
+    active_goal_xyz = atk_goal_xyz if carrying else (enemy_carrier_xyz if enemy_carrier_xyz is not None else obj_xyz)
+    if active_goal_xyz is not None:
+        g_dir, g_nd, g_ok, g_wp_y = field_map.find_tactical_next_step_3d(
+            ego_xyz, active_goal_xyz, threat_xyz=best_threat_xyz, enforce_goal_y=True
+        )
         if g_ok:
             mc[MC_OBJ_DX : MC_OBJ_DZ + 1] = g_dir
             mc[MC_OBJ_DIST] = g_nd
             mc[MC_OBJ_VALID] = 1.0
+            field_map.last_obj_wp_y = float(g_wp_y)
+    else:
+        field_map.last_obj_wp_y = ego_y
 
-    # [4:8] Frontier / Turf expansion vector
+    # [4:8] 3D Multi-Level Frontier / Turf expansion vector
     f_dir, f_nd, f_ok = field_map.find_best_frontier_or_turf_target(
         ego_xz,
         unknown_weight=profile.frontier_unknown_weight,
         turf_weight=profile.frontier_turf_weight,
+        ego_y=ego_y,
     )
     if f_ok:
         mc[MC_FRONT_DX : MC_FRONT_DZ + 1] = f_dir
         mc[MC_FRONT_DIST] = f_nd
         mc[MC_FRONT_VALID] = 1.0
+        field_map.last_front_wp_y = float(field_map.last_nav_wp_y)
+    else:
+        field_map.last_front_wp_y = ego_y
 
-    # [8:12] Cover / Friendly Turf Refuge vector
-    ref_dir, ref_nd, ref_ok = field_map.find_nearest_friendly_refuge(ego_xz)
-    if best_cover_xz is not None and (not ref_ok or (best_cover_d / max_diag) < ref_nd):
-        cv = best_cover_xz - ego_xz
+    # [8:12] Cover / Friendly Turf Refuge vector (same/accessible height layer)
+    ref_dir, ref_nd, ref_ok = field_map.find_nearest_friendly_refuge(ego_xz, ego_y=ego_y)
+    if best_cover_xyz is not None and (not ref_ok or (best_cover_d / max_diag) < ref_nd):
+        cv = best_cover_xyz[[0, 2]] - ego_xz
         cd = float(np.linalg.norm(cv))
         if cd > 1e-4:
             mc[MC_COV_DX : MC_COV_DZ + 1] = cv / cd
@@ -1835,8 +2275,8 @@ def compute_universal_memory_compass(
         mc[MC_COV_DIST] = ref_nd
         mc[MC_COV_VALID] = 1.0
 
-    # [16:24] 4-way clearance & surface advantage
-    clr4, surf4 = field_map.directional_clearance_and_surface(ego_xz)
+    # [16:24] 4-way clearance & surface advantage on active 3D surface layer
+    clr4, surf4 = field_map.directional_clearance_and_surface(ego_xz, ego_y=ego_y)
     mc[MC_CLR_N : MC_CLR_W + 1] = clr4
     mc[MC_SURF_N : MC_SURF_W + 1] = surf4
     return mc
@@ -2005,7 +2445,7 @@ def propose_universal_3d_candidates(
     has_lead = float(np.linalg.norm(lead_aim_xyz)) > 1e-4
 
     def _to_norm_pos3(xz: np.ndarray, y_val: float = ego_y) -> np.ndarray:
-        sm_xz = field_map.smooth_local_step(ego_xz, xz)
+        sm_xz = field_map.smooth_local_step(ego_xz, xz, ego_y=ego_y)
         p3 = np.array([sm_xz[0], y_val, sm_xz[1]], dtype=np.float32)
         return np.clip((p3 - mid) / half, -1.0, 1.0)
 
@@ -2021,14 +2461,14 @@ def propose_universal_3d_candidates(
     poses = np.zeros((NUM_CANDIDATES, CONT_POSE_DIM), dtype=np.float32)
     verbs = np.zeros((NUM_CANDIDATES,), dtype=np.uint8)
 
-    # Scan believed entities for primary objective, attack/defend pedestals, threats, pickups, and allies
-    pickup_xz: Optional[np.ndarray] = None
-    defend_xz: Optional[np.ndarray] = None
-    atk_goal_xz: Optional[np.ndarray] = None
-    enemy_carrier_xz: Optional[np.ndarray] = None
-    thr_pos_xz: Optional[np.ndarray] = None
+    # Scan believed entities for primary objective, attack/defend pedestals, threats, pickups, and allies (full 3D xyz)
+    pickup_xyz: Optional[np.ndarray] = None
+    defend_xyz: Optional[np.ndarray] = None
+    atk_goal_xyz: Optional[np.ndarray] = None
+    enemy_carrier_xyz: Optional[np.ndarray] = None
+    thr_pos_xyz: Optional[np.ndarray] = None
     best_thr_prio = -1.0
-    ally_xz: Optional[np.ndarray] = None
+    ally_xyz: Optional[np.ndarray] = None
     obj_xyz: Optional[np.ndarray] = None
     obj_radius = 0.50
     for i in range(min(MAX_ENTITIES, int(believed_count))):
@@ -2038,26 +2478,33 @@ def propose_universal_3d_candidates(
             continue
         t = float(ent[8])
         if SemanticTag.is_hostile(t):
-            exz = ent[[1, 3]]
-            dm_i = float(np.linalg.norm(exz - ego_xz))
+            exyz = ent[1:4]
+            dm_i = float(np.linalg.norm(exyz - believed_pos))
             prio_mult_i = 2.4 if SemanticTag.is_area_hazard(t) else (1.6 if SemanticTag.is_high_priority_threat(t) else 1.0)
             prio_i = prio_mult_i * conf_i / (1.0 + 0.18 * dm_i)
             if prio_i > best_thr_prio:
                 best_thr_prio = prio_i
-                thr_pos_xz = exz.copy()
-            if SemanticTag.is_enemy_carrier_or_shot(t) and float(ent[7]) >= 0.60 and enemy_carrier_xz is None:
-                enemy_carrier_xz = exz.copy()
+                thr_pos_xyz = exyz.copy()
+            if SemanticTag.is_enemy_carrier_or_shot(t) and float(ent[7]) >= 0.60 and enemy_carrier_xyz is None:
+                enemy_carrier_xyz = exyz.copy()
         elif SemanticTag.is_primary_objective(t) and obj_xyz is None:
             obj_xyz = ent[1:4].copy()
             obj_radius = float(ent[7])
-        elif SemanticTag.is_attack_goal(t) and atk_goal_xz is None:
-            atk_goal_xz = ent[[1, 3]].copy()
-        elif SemanticTag.is_resource_pickup(t) and pickup_xz is None:
-            pickup_xz = ent[[1, 3]].copy()
-        elif SemanticTag.is_defend_pedestal(t) and defend_xz is None:
-            defend_xz = ent[[1, 3]].copy()
-        elif SemanticTag.is_teammate(t) and ally_xz is None:
-            ally_xz = ent[[1, 3]].copy()
+        elif SemanticTag.is_attack_goal(t) and atk_goal_xyz is None:
+            atk_goal_xyz = ent[1:4].copy()
+        elif SemanticTag.is_resource_pickup(t) and pickup_xyz is None:
+            pickup_xyz = ent[1:4].copy()
+        elif SemanticTag.is_defend_pedestal(t) and defend_xyz is None:
+            defend_xyz = ent[1:4].copy()
+        elif SemanticTag.is_teammate(t) and ally_xyz is None:
+            ally_xyz = ent[1:4].copy()
+
+    pickup_xz = pickup_xyz[[0, 2]] if pickup_xyz is not None else None
+    defend_xz = defend_xyz[[0, 2]] if defend_xyz is not None else None
+    atk_goal_xz = atk_goal_xyz[[0, 2]] if atk_goal_xyz is not None else None
+    enemy_carrier_xz = enemy_carrier_xyz[[0, 2]] if enemy_carrier_xyz is not None else None
+    thr_pos_xz = thr_pos_xyz[[0, 2]] if thr_pos_xyz is not None else None
+    ally_xz = ally_xyz[[0, 2]] if ally_xyz is not None else None
 
     # Extract compass directions (named MC_* constants — zero raw index magic numbers!)
     obj_dir = mem_compass[MC_OBJ_DX : MC_OBJ_DZ + 1] if float(mem_compass[MC_OBJ_VALID]) > 0.5 else mem_compass[MC_FRONT_DX : MC_FRONT_DZ + 1]
@@ -2068,13 +2515,15 @@ def propose_universal_3d_candidates(
     thr_valid = float(mem_compass[MC_THR_VALID]) > 0.5
     thr_dir = mem_compass[MC_THR_DX : MC_THR_DZ + 1] if thr_valid else obj_dir
     d_thr_m = float(mem_compass[MC_THR_DIST]) * max_diag if thr_valid else 999.0
-    d_obj_m = float(np.linalg.norm(obj_xyz[[0, 2]] - ego_xz)) if obj_xyz is not None else 999.0
+    d_obj_m = float(np.linalg.norm(obj_xyz - believed_pos)) if obj_xyz is not None else 999.0
 
-    # M0: Direct Objective / Pedestal Route Advance — keeps safe ~4.25m standoff ONLY when line-of-fire is clear!
-    # (If a Stage-2 baffle wall occludes `obj_xyz` in `field_map.occ_state`, follow Dijkstra `obj_dir` around the wall!)
+    # M0: Direct Objective / Pedestal 3D Route Advance — keeps safe ~4.25m standoff ONLY when 3D line-of-fire is clear!
+    # (If a wall OR bridge deck slab occludes `obj_xyz` in MLS `field_map`, follow 3D A* `obj_dir` + `m0_wp_y`!)
     d_goal_m = float(mem_compass[MC_OBJ_DIST]) * max_diag if float(mem_compass[MC_OBJ_VALID]) > 0.5 else profile.step_move_m
+    m0_wp_y = float(field_map.last_obj_wp_y) if float(mem_compass[MC_OBJ_VALID]) > 0.5 else ego_y
+    m1_wp_y = float(field_map.last_front_wp_y) if float(mem_compass[MC_FRONT_VALID]) > 0.5 else ego_y
     obj_los_clear = (
-        field_map.has_clear_line_of_fire(ego_xz, obj_xyz[[0, 2]], target_clearance_m=max(0.85, obj_radius + 0.25))
+        field_map.has_clear_line_of_fire_3d(believed_pos, obj_xyz, target_clearance_m=max(0.85, obj_radius + 0.25))
         if obj_xyz is not None
         else True
     )
@@ -2087,7 +2536,7 @@ def propose_universal_3d_candidates(
         step0 = float(np.clip(standoff_delta0, -1.80, profile.step_move_m))
         m0_xz = ego_xz + (obj_dir if standoff_delta0 > 1.20 else u_sh) * step0
         m0_yaw, m0_pitch = _aim_yp_toward(obj_xyz, u_sh)
-        poses[CAND_IDX_OBJECTIVE_ADVANCE, 0:3] = _to_norm_pos3(m0_xz)
+        poses[CAND_IDX_OBJECTIVE_ADVANCE, 0:3] = _to_norm_pos3(m0_xz, y_val=m0_wp_y)
         poses[CAND_IDX_OBJECTIVE_ADVANCE, 3:6] = [m0_yaw, m0_pitch, 0.90]
         if has_ammo and d_sh <= profile.ranged_engage_max_m:
             verbs[CAND_IDX_OBJECTIVE_ADVANCE] = VERB_RELEASE_PLACE
@@ -2099,7 +2548,7 @@ def propose_universal_3d_candidates(
         m0_step = float(np.clip(max(d_goal_m, 1.35 if (shielded_obj and not obj_los_clear) else 0.0), 0.25, profile.step_move_m))
         m0_xz = ego_xz + obj_dir * m0_step
         m0_yaw, m0_pitch = _aim_yp_toward(lead_aim_xyz if has_lead else (obj_xyz if obj_los_clear else None), obj_dir)
-        poses[CAND_IDX_OBJECTIVE_ADVANCE, 0:3] = _to_norm_pos3(m0_xz)
+        poses[CAND_IDX_OBJECTIVE_ADVANCE, 0:3] = _to_norm_pos3(m0_xz, y_val=m0_wp_y)
         poses[CAND_IDX_OBJECTIVE_ADVANCE, 3:6] = [m0_yaw, m0_pitch, 0.94]
         if on_friendly_surf and m0_step > 1.20 and not thr_valid:
             verbs[CAND_IDX_OBJECTIVE_ADVANCE] = VERB_EVADE_HAZARD
@@ -2111,12 +2560,12 @@ def propose_universal_3d_candidates(
         else:
             verbs[CAND_IDX_OBJECTIVE_ADVANCE] = VERB_APPROACH_HOVER
 
-    # M1: Turf / Epistemic Frontier Expansion + Forward Paint
+    # M1: Turf / Epistemic Frontier Expansion + Forward Paint (3D elevation-aware)
     d_front_m = float(mem_compass[MC_FRONT_DIST]) * max_diag if float(mem_compass[MC_FRONT_VALID]) > 0.5 else profile.step_move_m
     m1_step = float(np.clip(d_front_m, 0.45, profile.step_move_m))
     m1_xz = ego_xz + front_dir * m1_step
     m1_yaw, m1_pitch = _aim_yp_toward(None, front_dir)
-    poses[CAND_IDX_FRONTIER_TURF, 0:3] = _to_norm_pos3(m1_xz)
+    poses[CAND_IDX_FRONTIER_TURF, 0:3] = _to_norm_pos3(m1_xz, y_val=m1_wp_y)
     poses[CAND_IDX_FRONTIER_TURF, 3:6] = [m1_yaw, -0.22 if has_ammo else m1_pitch, 0.85]
     verbs[CAND_IDX_FRONTIER_TURF] = VERB_RELEASE_PLACE if (has_ammo and float(np.min(mem_compass[MC_SURF_N : MC_SURF_W + 1])) < 0.65) else VERB_APPROACH_HOVER
 
@@ -2130,18 +2579,30 @@ def propose_universal_3d_candidates(
     poses[CAND_IDX_STRAFE_RIGHT_ENGAGE, 3:6] = [m2_yaw, m2_pitch, 0.88]
     verbs[CAND_IDX_STRAFE_RIGHT_ENGAGE] = VERB_RELEASE_PLACE if (has_ammo and (has_lead or thr_valid or obj_xyz is not None)) else VERB_APPROACH_HOVER
 
-    # M3: Wing / Off-Axis Flank Detour + Fast Stealth Swim or Ballistic Lead-Aim!
-    flank_goal_xz = (
-        atk_goal_xz
-        if (carrying and atk_goal_xz is not None)
-        else (enemy_carrier_xz if enemy_carrier_xz is not None else (obj_xyz[[0, 2]] if obj_xyz is not None else (ego_xz + obj_dir * 8.0)))
+    # M3: Wing / Off-Axis Flank Detour + Fast Stealth Swim or Ballistic Lead-Aim (3D elevation-aware)!
+    flank_goal_xyz = (
+        atk_goal_xyz
+        if (carrying and atk_goal_xyz is not None)
+        else (enemy_carrier_xyz if enemy_carrier_xyz is not None else (obj_xyz if obj_xyz is not None else None))
     )
+    flank_goal_xz = flank_goal_xyz[[0, 2]] if flank_goal_xyz is not None else (ego_xz + obj_dir * 8.0)
+    flank_goal_y = float(flank_goal_xyz[1]) if flank_goal_xyz is not None else None
+    m3_wp_y = ego_y
     if thr_valid and d_thr_m <= 5.2:
         perp_l = -perp_r
         flank_dir = 0.72 * perp_l + 0.28 * obj_dir
         flank_dir /= max(1e-4, float(np.linalg.norm(flank_dir)))
     else:
-        flank_dir, _, _ = field_map.find_flank_detour_next_step(ego_xz, flank_goal_xz, obj_dir, threat_xz=thr_pos_xz)
+        flank_dir, _, _ = field_map.find_flank_detour_next_step(
+            ego_xz,
+            flank_goal_xz,
+            obj_dir,
+            threat_xz=thr_pos_xz,
+            start_y=ego_y,
+            goal_y=flank_goal_y,
+            threat_y=float(thr_pos_xyz[1]) if thr_pos_xyz is not None else None,
+        )
+        m3_wp_y = float(field_map.last_nav_wp_y)
     step_l = profile.evade_move_m if on_friendly_surf else (profile.stealth_move_m if goal_mode == GOAL_MODE_STEALTH_FLANK else profile.step_move_m)
     m3_xz = ego_xz + flank_dir * step_l
     wn3, we3, ws3, ww3 = max(0.0, float(flank_dir[1])), max(0.0, float(flank_dir[0])), max(0.0, -float(flank_dir[1])), max(0.0, -float(flank_dir[0]))
@@ -2169,7 +2630,7 @@ def propose_universal_3d_candidates(
         m3_yaw, m3_pitch = _aim_yp_toward(lead_aim_xyz if has_lead else None, thr_dir if thr_valid else flank_dir)
         m3_spd = 0.85
         m3_verb = VERB_APPROACH_HOVER
-    poses[CAND_IDX_FLANK_DETOUR, 0:3] = _to_norm_pos3(m3_xz)
+    poses[CAND_IDX_FLANK_DETOUR, 0:3] = _to_norm_pos3(m3_xz, y_val=m3_wp_y)
     poses[CAND_IDX_FLANK_DETOUR, 3:6] = [m3_yaw, m3_pitch, m3_spd]
     verbs[CAND_IDX_FLANK_DETOUR] = m3_verb
 
@@ -2276,17 +2737,17 @@ def propose_universal_3d_candidates(
         poses[CAND_IDX_SHIELD_OR_BURST, 3:6] = [math.atan2(float(p_dir[0]), float(p_dir[1])), -0.18, 0.85]
         verbs[CAND_IDX_SHIELD_OR_BURST] = VERB_GRASP_PICK if pickup_xz is not None else VERB_APPROACH_HOVER
 
-    # M6: Tactical Resource/Pickup Route (when visible & base safe) OR Team Rally / Defend Base Pedestal
+    # M6: Tactical Resource/Pickup 3D Route (when visible & base safe) OR Team Rally / Defend Base Pedestal
     if (
-        pickup_xz is not None
+        pickup_xyz is not None
         and (not carrying)
         and float(proprio[PROPRIO_IDX_OBJ_PROGRESS]) >= 0.45
     ):
-        d_pick = float(np.linalg.norm(pickup_xz - ego_xz))
-        r_dir, _, _ = field_map.find_tactical_next_step(ego_xz, pickup_xz, threat_xz=None)
+        d_pick = float(np.linalg.norm(pickup_xyz - believed_pos))
+        r_dir, _, _, r_wp_y = field_map.find_tactical_next_step_3d(believed_pos, pickup_xyz, threat_xyz=None, enforce_goal_y=True)
         m6_step = float(np.clip(d_pick, 0.25, profile.step_move_m))
         m6_yaw, m6_pitch = _aim_yp_toward(lead_aim_xyz if has_lead else None, thr_dir if thr_valid else r_dir)
-        poses[CAND_IDX_RALLY_OR_PICKUP, 0:3] = _to_norm_pos3(ego_xz + r_dir * m6_step)
+        poses[CAND_IDX_RALLY_OR_PICKUP, 0:3] = _to_norm_pos3(ego_xz + r_dir * m6_step, y_val=r_wp_y)
         poses[CAND_IDX_RALLY_OR_PICKUP, 3:6] = [m6_yaw, m6_pitch, 0.92]
         if d_pick <= 1.50:
             verbs[CAND_IDX_RALLY_OR_PICKUP] = VERB_GRASP_PICK
@@ -2295,12 +2756,13 @@ def propose_universal_3d_candidates(
         else:
             verbs[CAND_IDX_RALLY_OR_PICKUP] = VERB_APPROACH_HOVER
     else:
-        rally_tgt = ally_xz if ally_xz is not None else defend_xz
-        if rally_tgt is not None:
-            r_dir, _, _ = field_map.find_tactical_next_step(ego_xz, rally_tgt, threat_xz=None)
+        rally_tgt_xyz = ally_xyz if ally_xyz is not None else defend_xyz
+        r_wp_y = ego_y
+        if rally_tgt_xyz is not None:
+            r_dir, _, _, r_wp_y = field_map.find_tactical_next_step_3d(believed_pos, rally_tgt_xyz, threat_xyz=None, enforce_goal_y=True)
         else:
             r_dir = -obj_dir
-        poses[CAND_IDX_RALLY_OR_PICKUP, 0:3] = _to_norm_pos3(ego_xz + r_dir * profile.step_move_m)
+        poses[CAND_IDX_RALLY_OR_PICKUP, 0:3] = _to_norm_pos3(ego_xz + r_dir * profile.step_move_m, y_val=r_wp_y)
         poses[CAND_IDX_RALLY_OR_PICKUP, 3:6] = [math.atan2(float(r_dir[0]), float(r_dir[1])), -0.12, 0.85]
         verbs[CAND_IDX_RALLY_OR_PICKUP] = VERB_COMMUNICATE_PING if (ally_xz is not None and float(proprio[PROPRIO_IDX_OBJ_PROGRESS]) < 0.45) else VERB_APPROACH_HOVER
 
@@ -2642,7 +3104,7 @@ def run_spatial_timing_3d_process(
             td_goal_mode = int(cog_rec["topdown_goal_mode"]) if cog_rec is not None else GOAL_MODE_BALANCED_EXPLORE
             if cog_rec is not None and int(cog_rec["episode_id"]) == int(w_rec["episode_id"]):
                 hippo.field_map.set_strategic_lane_code(int(cog_rec["strategic_lane_code"]))
-            prev_bel_xz = hippo.believed_pos[[0, 2]].copy()
+            prev_bel_pos = hippo.believed_pos.copy()
             td_focus_xyz = cog_rec["topdown_focus_xyz"].copy() if cog_rec is not None else None
             td_slot_coords = cog_rec["vis_slot_coords"].copy() if cog_rec is not None else None
             td_slot_valence = cog_rec["vis_slot_valence"].copy() if cog_rec is not None else None
@@ -2668,7 +3130,9 @@ def run_spatial_timing_3d_process(
                 gwt_ignition=td_ign,
             )
             if bool(sp_out.get("respawn_event_flag", False)):
-                hippo.field_map.register_strategic_hazard_scar(float(prev_bel_xz[0]), float(prev_bel_xz[1]))
+                hippo.field_map.register_strategic_hazard_scar(
+                    float(prev_bel_pos[0]), float(prev_bel_pos[2]), dead_y=float(prev_bel_pos[1])
+                )
 
             lead_xyz, opp_prob, kin_risk, scene_spd = cerebellum.predict_lead_and_crossfire(
                 sp_out["believed_self_pos"],
