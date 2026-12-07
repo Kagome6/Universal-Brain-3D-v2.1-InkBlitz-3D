@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-universal_brain_3d_core.py — Domain-Agnostic 3D Functionalist Cognitive Engine (v2.3.0)
+universal_brain_3d_core.py — Domain-Agnostic 3D Functionalist Cognitive Engine (v2.3.4)
 =======================================================================================
 Closed-Loop Asynchronous Whole-Brain Architecture for Partially Observable 3D Environments
 (`InkBlitz 3D` Paint-Territory & BlitzCore Escort Arena / Built-in Headless 3D Tactical Arena).
@@ -166,6 +166,9 @@ def run_universal_brain_3d_orchestrator(
             apply_checkpoint_genes_to_cfg(cfg, meta["genes"])
         if "scaffold_prior_scale" in meta and ("genes" not in meta or "scaffold_prior_scale" not in meta.get("genes", {})):
             cfg.scaffold_prior_scale = float(np.clip(float(meta["scaffold_prior_scale"]), 0.0, 1.0))
+    if str(cfg.policy_mode) == "pure_neural" and (not bool(cfg.enable_learning)):
+        # Pure-neural inference mode must never inherit a stale scaffold prior from default CLI flags or legacy checkpoints
+        cfg.scaffold_prior_scale = 0.0
 
     ctx = mp.get_context("spawn")
     uid = f"B3D2_{os.getpid()}_{int(time.perf_counter_ns() & 0xFFFFF)}"
@@ -694,7 +697,7 @@ def run_full_self_verification() -> bool:
     Execute all 7 automated verification stages with zero residual test files (`TemporaryDirectory`).
     """
     print("=" * 78)
-    print("  Universal Brain 3D v2.3.0 — 7-Stage End-to-End Verification Suite")
+    print("  Universal Brain 3D v2.3.4 — 7-Stage End-to-End Verification Suite")
     print("=" * 78)
 
     # --- STAGE 1: Wire Framing (`UB3D` v1/v2, `UBMC`, `UBNT`, `UBNC`, `UBND`) & SeqLock CRC32 ---
@@ -1465,7 +1468,7 @@ def run_world_model_verification(load_weights_path: str = "", seed: int = 2026) 
 
 
 def build_cli_arg_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(description="Universal Brain 3D v2.3.0 — Domain-Agnostic 3D Cognitive Engine")
+    ap = argparse.ArgumentParser(description="Universal Brain 3D v2.3.4 — Domain-Agnostic 3D Cognitive Engine")
     ap.add_argument("--mode", type=str, default="verify_all", choices=["verify_all", "verify_world_model", "play", "train"])
     ap.add_argument("--env", type=str, default="builtin_3d", choices=["builtin_3d", "unity_tcp"])
     ap.add_argument("--task-profile", type=str, default="turf_objective", choices=list(get_task_profile("universal_tactical") and ["universal_tactical", "turf_objective"]))
@@ -1533,7 +1536,7 @@ def main() -> int:
         visual_mode=args.visual_mode,
         policy_mode=args.policy_mode,
         anneal_transitions=args.anneal_transitions,
-        scaffold_prior_scale=float(np.clip(args.scaffold_prior_scale, 0.0, 1.0)),
+        scaffold_prior_scale=(0.0 if (args.policy_mode == "pure_neural" and not learn_flag) else float(np.clip(args.scaffold_prior_scale, 0.0, 1.0))),
         time_scale=args.time_scale,
         enable_learning=learn_flag,
         autosave_per_episode=args.autosave_per_episode,

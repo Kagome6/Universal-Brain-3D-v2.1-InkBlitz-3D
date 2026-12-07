@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 brain3d_spatial_timing.py — 4-Layer Allocentric Field Map, Landmark EKF-SLAM,
-Ballistic Cerebellum, Authoritative 8-Candidate Proposal & Basal Ganglia Gate (P3, v2.3.0)
+Ballistic Cerebellum, Authoritative 8-Candidate Proposal & Basal Ganglia Gate (P3, v2.3.4)
 ==========================================================================================
 Barrier 1 Guarantee: Strictly Zero-PyTorch (`"torch" not in sys.modules`).
 License: GNU General Public License v3.0 (GPL-3.0)
@@ -514,12 +514,12 @@ class MultiLayerCognitiveFieldMap3D:
 
         score = (
             (
-                float(unknown_weight) * (0.45 * unk_adj + 0.55 * stale_gain)
+                float(unknown_weight) * (0.30 * unk_adj + 0.55 * stale_gain)
                 + float(turf_weight) * unpainted_gain
             ) * self._strategic_lane_mult_grid
             - 1.35 * self.dwell_saturation
             - 1.25 * self.strategic_hazard_scar
-            - 0.14 * dist_cells
+            - 0.20 * dist_cells
         )
 
         # Spatial target commitment hysteresis: keep current target until reached (< 1.15 cells) or saturated/stale
@@ -706,7 +706,8 @@ class MultiLayerCognitiveFieldMap3D:
                 dh_pos = dh if dh > 0.0 else 0.0
                 step_cost = base_step * (1.0 - 0.25 * s_pos + 1.15 * s_neg + 0.65 * dh_pos + 1.35 * scar_l[n_flat])
                 if occ == unk_code:
-                    step_cost += 0.22 * base_step
+                    # v2.3.4: Strongly prefer visually verified FREE floor over blind detouring through UNKNOWN space
+                    step_cost += 0.85 * base_step
                 if tz >= 0:
                     rdz = float(nz - tz)
                     rdx = float(nx_i - tx)

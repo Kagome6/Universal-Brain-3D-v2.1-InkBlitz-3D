@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 brain3d_cognitive_procs.py — Homeostasis, Information Geometry (`Phi_G` / Fisher-Rao),
-System1Reflex (P4), ConsciousGWT (P5), LanguageCortex (P6) & TelemetryConsole (P7) [v2.3.0]
+System1Reflex (P4), ConsciousGWT (P5), LanguageCortex (P6) & TelemetryConsole (P7) [v2.3.4]
 ===========================================================================================
 Barrier 1 Guarantee: Strictly Zero-PyTorch (`"torch" not in sys.modules`).
 License: GNU General Public License v3.0 (GPL-3.0)
@@ -571,8 +571,12 @@ def compute_gene_modulated_mip_and_fr(
                 if dir_clr < 0.35 and stag > 0.35:
                     q_star[m] -= 0.75 * stag * ((0.35 - dir_clr) / 0.35)
                 elif dn >= 0.07:
-                    route_align = max(0.0, max(dot_obj, dot_front))
-                    q_star[m] += 0.42 * stag * (0.35 + 0.65 * route_align) * (0.50 + 0.50 * dir_clr)
+                    if scaf_w > 0.0:
+                        route_align = max(0.0, max(dot_obj, dot_front))
+                        q_star[m] += 0.42 * stag * (0.35 + 0.65 * scaf_w * route_align) * (0.50 + 0.50 * dir_clr)
+                    else:
+                        # Autonomous pure-neural mode: neutral anti-freeze nudge toward open clearance only (zero goal/frontier bias!)
+                        q_star[m] += 0.16 * stag * (0.50 + 0.50 * dir_clr)
 
         # Centralized SafetyShield: Anti-Freeze Veto in open space under threat + RSSM Survival Veto
         if shield_on and exposed_threat and vb == VERB_IDLE_OBSERVE:

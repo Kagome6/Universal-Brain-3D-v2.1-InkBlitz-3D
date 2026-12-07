@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-arena_pbt_trainer.py — 1-GPU Parallel Multi-Arena PBT & Competitive Self-Play League Trainer (v2.3.3)
+arena_pbt_trainer.py — 1-GPU Parallel Multi-Arena PBT & Competitive Self-Play League Trainer (v2.3.4)
 =====================================================================================================
 Encapsulates simultaneous multi-environment execution (`builtin_3d` parallel worker processes OR
 `unity_tcp` multi-port simultaneous arenas inside a single Unity instance) + Population-Based
@@ -2269,8 +2269,13 @@ def run_arena_slot_worker_process(
             multi_stage_eval = bool(g_cmd.get("multi_stage_eval", False))
             base_stage_id = max(1, int(g_cmd.get("base_stage_id", cfg.default_stage_id)))
             apply_checkpoint_genes_to_cfg(learner_driver.cfg, g_cmd.get("genes"))
+            apply_checkpoint_genes_to_cfg(opp_driver.cfg, g_cmd.get("opp_genes") or g_cmd.get("genes"))
             eff_l_train = bool(g_cmd.get("trainable", False)) if is_spectate else bool(g_cmd.get("trainable", True))
             eff_l_pol = "pure_neural" if is_spectate else str(g_cmd.get("policy_mode", cfg.policy_mode))
+            if is_spectate:
+                # Strictly enforce zero hand-crafted compass prior bias on BOTH teams during inference spectate!
+                learner_driver.cfg.scaffold_prior_scale = 0.0
+                opp_driver.cfg.scaffold_prior_scale = 0.0
             learner_driver.rebind_brain(slot_id, eff_l_pol, eff_l_train)
 
             eff_opp_pol = "pure_neural" if is_spectate else str(g_cmd.get("opp_policy_mode", cfg.policy_mode))
@@ -3388,7 +3393,8 @@ def run_2v2_spectate_worker_process(
         eff_train = bool(g_cmd.get("trainable", False))
         will_sleep = bool(g_cmd.get("sleep_after_ep", False))
         for p_i in range(4):
-            apply_checkpoint_genes_to_cfg(drivers[p_i].cfg, g_cmd.get("genes"))
+            apply_checkpoint_genes_to_cfg(drivers[p_i].cfg, g_cmd.get("genes") if team_signs[p_i] > 0 else (g_cmd.get("opp_genes") or g_cmd.get("genes")))
+            drivers[p_i].cfg.scaffold_prior_scale = 0.0
             drivers[p_i].cog_phase = 0 if team_signs[p_i] > 0 else 2
             if team_signs[p_i] > 0:
                 drivers[p_i].rebind_brain(0, "pure_neural", eff_train)
@@ -3721,10 +3727,13 @@ def run_arena_spectate_coordinator(
         init_genes = dict(PBT_ARCHETYPES[0])
         if isinstance(meta_a.get("genes"), dict):
             init_genes.update(meta_a["genes"])
-        if "scaffold_prior_scale" in meta_a:
-            init_genes["scaffold_prior_scale"] = float(meta_a["scaffold_prior_scale"])
-        elif "scaffold_prior_scale" not in init_genes and int(meta_a.get("train_steps_done", 0)) >= 150:
-            init_genes["scaffold_prior_scale"] = 0.0
+        # Spectate inference is strictly autonomous neural ranking (zero hand-crafted compass scaffold prior)
+        init_genes["scaffold_prior_scale"] = 0.0
+
+        opp_genes = dict(init_genes)
+        if isinstance(meta_b.get("genes"), dict):
+            opp_genes.update(meta_b["genes"])
+        opp_genes["scaffold_prior_scale"] = 0.0
 
         gen_cmd_q.put({
             "cmd": "run_gen",
@@ -3733,6 +3742,7 @@ def run_arena_spectate_coordinator(
             "opp_brain_id": spectate_opp_brain_id,
             "opp_label": "spectate_opp",
             "genes": init_genes,
+            "opp_genes": opp_genes,
             "trainable": bool(continual_learning),
             "sleep_after_ep": bool(continual_learning and eff_sleep_ep > 0),
             "spectate_endless": True,
@@ -3834,7 +3844,7 @@ def run_pbt_self_verification() -> bool:
       3. Strict `Barrier 1` (`torch` never imported in Coordinator or Arena Workers) & Zero Residual Files!
     """
     print("=" * 78)
-    print("  Arena PBT & Competitive Self-Play League v2.3.3 — Verification Suite")
+    print("  Arena PBT & Competitive Self-Play League v2.3.4 — Verification Suite")
     print("=" * 78)
 
     # 1. Verify Team-Perspective 180-degree Canonicalization Involution
@@ -3952,7 +3962,7 @@ def main() -> int:
         cfg = Brain3DConfig(
             task_profile=args.task_profile,
             policy_mode="pure_neural",
-            scaffold_prior_scale=float(np.clip(args.scaffold_prior_scale, 0.0, 1.0)),
+            scaffold_prior_scale=0.0,
             default_stage_id=args.stage_id,
             hippo_memory_mode=args.hippo_memory_mode,
             time_scale=args.time_scale,
