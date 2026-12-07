@@ -1539,7 +1539,7 @@ namespace InkBlitz3D
 
             // Top App Bar (Material 3 Dark Header + Rounded Tonal Action Pills)
             GUI.Label(new Rect(x0 + 22f, y0 + 13f, panelW - 350f, 28f),
-                "<b>InkBlitz 3D — 汎用脳型アーキテクチャ v2.3.3 実験環境</b>", _stTitle);
+                "<b>InkBlitz 3D — 汎用脳型アーキテクチャ v2.4.0 実験環境</b>", _stTitle);
             string infoBtnLabel = _showLegalInfoPage ? "← メニューへ戻る" : "規約・ライセンス・開発情報";
             if (GUI.Button(new Rect(x0 + panelW - 322f, y0 + 12f, 196f, 30f), infoBtnLabel, _showLegalInfoPage ? _stBtnChipSel : _stBtnSub))
             {
@@ -1888,7 +1888,7 @@ namespace InkBlitz3D
             GUILayout.Label("<color=#FFD27F><b>1. 頭脳部・システム開発元 (Developer & Brain Architecture)</b></color>", _stHeader);
             GUILayout.Space(3f);
             GUILayout.Label(
-                "・3D汎用疑似脳アーキテクチャ（Universal Brain 3D v2.3.3）および本実験環境の開発元：<b>Alpha496</b>\n" +
+                "・3D汎用疑似脳アーキテクチャ（Universal Brain 3D v2.4.0）および本実験環境の開発元：<b>Alpha496</b>\n" +
                 "・本ソフトウェアは、海馬空間認知・小脳3D弾道予測・大脳基底核ゲート制御・GWT意識統合・情報幾何学（Φ_G）および睡眠記憶固定化（S-1〜S-4）の統合動作を検証するための非公開技術試験ビルドです。",
                 _stBody);
 
