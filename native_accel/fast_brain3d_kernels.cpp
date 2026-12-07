@@ -153,7 +153,7 @@ UB3D_API int ub3d_astar_tactical_step(
             float s_neg = surf < 0.0f ? -surf : 0.0f;
             float dh_pos = dh > 0.0f ? dh : 0.0f;
             float step_cost = base_step * (1.0f - 0.25f * s_pos + 1.15f * s_neg + 0.65f * dh_pos + 1.35f * scar_map[n_flat]);
-            if (occ == 0) step_cost += 0.22f * base_step; // UNKNOWN == 0
+            if (occ == 0) step_cost += 0.85f * base_step; // UNKNOWN == 0 (v2.3.4: prefer verified FREE floor over blind UNKNOWN detours)
 
             if (tz >= 0) {
                 float rdz = float(nz - tz);
@@ -706,10 +706,10 @@ UB3D_API int ub3d_select_frontier_cell(
             float stale = clamp_f(1.0f - visit_freshness[f], 0.0f, 1.0f);
             float dist_c = std::hypot(float(ix - ego_ix), float(iz - ego_iz));
 
-            float sc = (unknown_weight * (0.45f * float(unk_adj) + 0.55f * stale) + turf_weight * unpainted) * lane_mult_grid[f]
+            float sc = (unknown_weight * (0.30f * float(unk_adj) + 0.55f * stale) + turf_weight * unpainted) * lane_mult_grid[f]
                      - 1.35f * dwell_saturation[f]
                      - 1.25f * strategic_hazard_scar[f]
-                     - 0.14f * dist_c;
+                     - 0.20f * dist_c;
 
             if (iz == committed_cz && ix == committed_cx) {
                 comm_score = sc;
