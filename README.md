@@ -167,7 +167,8 @@ Depending on real-time tactical risk and prediction error, control authority shi
 | **Predicted Lethal Trap** | **System 2 Override** (`10–12 Hz`) | 3-Head RSSM (`Survival Shield`) + `ActiveGWT` | World model foresees multi-step elimination risk, vetoes risky System-1 choices, and ignites global re-planning. |
 | **Immediate Survival Crisis** | **Active Escape Exemption** (`60 Hz`) | `STN-SNr` Veto Bypass + Stealth Dive | Unlocks basal-ganglia braking exclusively for friendly-ink dive evasion so the agent never freezes under fire. |
 
-<img width="1920" height="1095" alt="architecturePipeline3" src="https://github.com/user-attachments/assets/0c8566df-638b-418c-a2d0-22dd197134c9" />
+<img width="1920" height="1095" alt="architecturePipeline3" src="https://github.com/user-attachments/assets/9244b6f6-2455-4372-9e5e-08e9d258b78c" />
+
 
 ---
 
