@@ -53,7 +53,7 @@ namespace UniversalBrain3D
         public string pbtCheckpointDir = @"checkpoints\user_runs";
         public bool enableSleepConsolidation = true;
         [Range(0, 16)] public int sleepConsolidationEpochs = 6;
-        [Range(1, 2)] public int activeStageId = 1; // 1 = Classic Citadel, 2 = Occluded Twin-Flank
+        [Range(1, 3)] public int activeStageId = 1; // 1 = Classic Citadel, 2 = Occluded Twin-Flank, 3 = Pocket & Grounded Slopes
         public string hippoMemoryMode = "adaptive"; // "adaptive" | "carry_same_stage" | "reset_always"
         public bool spectateContinualLearning = false;
         public bool spectate2v2BrainRadio = false;
@@ -316,7 +316,7 @@ namespace UniversalBrain3D
             latestBackendError = "";
 
             int unityPid = Process.GetCurrentProcess().Id;
-            int stageArgVal = Mathf.Clamp(activeStageId, 1, 2);
+            int stageArgVal = Mathf.Clamp(activeStageId, 1, 3);
             string hippoArg = string.IsNullOrWhiteSpace(hippoMemoryMode) ? "adaptive" : hippoMemoryMode.Trim();
             string scriptPath;
             string args;

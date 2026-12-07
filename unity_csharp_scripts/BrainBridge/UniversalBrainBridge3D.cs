@@ -344,8 +344,21 @@ namespace UniversalBrain3D
             Array.Clear(_txBufV1, cgOffset, 128);
             if (!string.IsNullOrEmpty(caregiverUtterance))
             {
-                int charCap = Mathf.Min(caregiverUtterance.Length, 42);
-                Encoding.UTF8.GetBytes(caregiverUtterance, 0, charCap, _txBufV1, cgOffset);
+                // Truncate safely at <= 127 UTF-8 bytes without splitting multi-byte codepoints (ASCII up to 127 chars)
+                byte[] utf8 = Encoding.UTF8.GetBytes(caregiverUtterance);
+                int byteLen = utf8.Length;
+                if (byteLen > 127)
+                {
+                    byteLen = 127;
+                    while (byteLen > 0 && (utf8[byteLen] & 0xC0) == 0x80)
+                    {
+                        byteLen--;
+                    }
+                }
+                if (byteLen > 0)
+                {
+                    Buffer.BlockCopy(utf8, 0, _txBufV1, cgOffset, byteLen);
+                }
             }
             uint crc = ComputeCrc32(_txBufV1, 0, UB3D_V1_BYTES - 8);
             Buffer.BlockCopy(BitConverter.GetBytes(crc), 0, _txBufV1, UB3D_V1_BYTES - 8, 4);
