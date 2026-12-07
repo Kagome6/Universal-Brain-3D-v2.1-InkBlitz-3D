@@ -198,7 +198,7 @@ namespace InkBlitz3D
                                && coordinator.spectate2v2BrainRadio;
                 bool effSupportActive = enableSupportTrooperBots || is2v2Radio;
                 arenas[i].drivenByMultiManager = true;
-                int targetStage = Mathf.Clamp(activeStageId, 1, 2);
+                int targetStage = Mathf.Clamp(activeStageId, 1, InkBlitzArenaSettings.MaxStageId);
                 if (arenas[i].settings != null && arenas[i].settings.stageId != targetStage)
                     arenas[i].RebuildArenaForStage(targetStage);
                 if (arenas[i].settings != null)
@@ -378,7 +378,7 @@ namespace InkBlitz3D
 
         public void SetActiveStage(int stageId)
         {
-            activeStageId = (stageId == 2) ? 2 : 1;
+            activeStageId = Mathf.Clamp(stageId, 1, InkBlitzArenaSettings.MaxStageId);
             if (coordinator != null)
                 coordinator.activeStageId = activeStageId;
 
@@ -454,7 +454,9 @@ namespace InkBlitz3D
             else
             {
                 _targetCamPitch = 43f;
-                _targetCamDist = 28.8f;
+                bool isStage3 = (activeStageId == 3)
+                    || (arenas.Count > 0 && arenas[Mathf.Clamp(focusedArenaIndex, 0, arenas.Count - 1)]?.settings?.stageId == 3);
+                _targetCamDist = isStage3 ? 38.0f : 28.8f;
             }
 
             if (instant)
@@ -683,8 +685,11 @@ namespace InkBlitz3D
             }
             else
             {
-                _targetPanXZ.x = Mathf.Clamp(_targetPanXZ.x, -10.0f, 10.0f);
-                _targetPanXZ.y = Mathf.Clamp(_targetPanXZ.y, -14.0f, 14.0f);
+                InkBlitzArenaSettings curCfg = (arenas.Count > 0) ? arenas[Mathf.Clamp(focusedArenaIndex, 0, arenas.Count - 1)]?.settings : null;
+                float panMaxX = (curCfg != null) ? Mathf.Max(10.0f, curCfg.arenaWidthX * 0.5f - 2.0f) : 10.0f;
+                float panMaxZ = (curCfg != null) ? Mathf.Max(14.0f, curCfg.arenaLengthZ * 0.5f - 2.0f) : 14.0f;
+                _targetPanXZ.x = Mathf.Clamp(_targetPanXZ.x, -panMaxX, panMaxX);
+                _targetPanXZ.y = Mathf.Clamp(_targetPanXZ.y, -panMaxZ, panMaxZ);
             }
         }
 

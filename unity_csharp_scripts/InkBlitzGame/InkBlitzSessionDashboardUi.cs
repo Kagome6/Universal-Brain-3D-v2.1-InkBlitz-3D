@@ -320,7 +320,7 @@ namespace InkBlitz3D
             if (PlayerPrefs.HasKey("IB3D_ColorPalette"))
                 uiColorPaletteIndex = Mathf.Clamp(PlayerPrefs.GetInt("IB3D_ColorPalette", uiColorPaletteIndex), 0, InkBlitzInkPalettes.Count - 1);
             if (PlayerPrefs.HasKey("IB3D_StageId"))
-                uiStageId = (PlayerPrefs.GetInt("IB3D_StageId", uiStageId) == 2) ? 2 : 1;
+                uiStageId = Mathf.Clamp(PlayerPrefs.GetInt("IB3D_StageId", uiStageId), 1, InkBlitzArenaSettings.MaxStageId);
 
             _genInputBuf = uiGenerations.ToString();
             _epsInputBuf = uiEpisodesPerGen.ToString();
@@ -345,13 +345,13 @@ namespace InkBlitz3D
             PlayerPrefs.SetInt("IB3D_SupportBots", uiEnableSupportBots ? 1 : 0);
             PlayerPrefs.SetInt("IB3D_SleepMode", Mathf.Clamp(uiSleepMode, 0, 2));
             PlayerPrefs.SetInt("IB3D_ColorPalette", Mathf.Clamp(uiColorPaletteIndex, 0, InkBlitzInkPalettes.Count - 1));
-            PlayerPrefs.SetInt("IB3D_StageId", (uiStageId == 2) ? 2 : 1);
+            PlayerPrefs.SetInt("IB3D_StageId", Mathf.Clamp(uiStageId, 1, InkBlitzArenaSettings.MaxStageId));
             PlayerPrefs.Save();
         }
 
         private void ApplyStageSelection(int stageId)
         {
-            uiStageId = (stageId == 2) ? 2 : 1;
+            uiStageId = Mathf.Clamp(stageId, 1, InkBlitzArenaSettings.MaxStageId);
             if (coordinator != null)
                 coordinator.activeStageId = uiStageId;
             if (multiManager != null)
@@ -496,7 +496,7 @@ namespace InkBlitz3D
                         else if (kb.pKey.wasPressedThisFrame)
                             ApplyPaletteSelection(uiColorPaletteIndex + 1);
                         else if (kb.mKey.wasPressedThisFrame)
-                            ApplyStageSelection(uiStageId == 1 ? 2 : 1);
+                            ApplyStageSelection((uiStageId % InkBlitzArenaSettings.MaxStageId) + 1);
                     }
                 }
                 else if (!IsLauncherOpen && !editingText)
@@ -759,7 +759,7 @@ namespace InkBlitz3D
             coordinator.pbtPolicyMode = _policy;
             coordinator.enableSleepConsolidation = (uiSleepMode > 0);
             coordinator.sleepConsolidationEpochs = (uiSleepMode == 2) ? 10 : ((uiSleepMode == 1) ? 6 : 0);
-            coordinator.activeStageId = (uiStageId == 2) ? 2 : 1;
+            coordinator.activeStageId = Mathf.Clamp(uiStageId, 1, InkBlitzArenaSettings.MaxStageId);
             coordinator.enableStrategyBroadcast = uiEnableGemmaBroadcast;
             coordinator.ollamaComputeMode = ResolveOllamaComputeModeName(uiOllamaComputeMode);
             coordinator.pbtCheckpointDir = @"checkpoints\user_runs";
@@ -803,7 +803,7 @@ namespace InkBlitz3D
                 ? BrainSessionRunMode.SingleArenaSelfPlaySpectate
                 : BrainSessionRunMode.SinglePlaySpectate;
             coordinator.singlePlayPolicyMode = "pure_neural";
-            coordinator.activeStageId = (uiStageId == 2) ? 2 : 1;
+            coordinator.activeStageId = Mathf.Clamp(uiStageId, 1, InkBlitzArenaSettings.MaxStageId);
             coordinator.spectateContinualLearning = uiSpectateContinualLearn;
             coordinator.spectate2v2BrainRadio = uiSelfPlaySpectate && uiSpectate2v2BrainRadio;
             coordinator.enableStrategyBroadcast = uiEnableGemmaBroadcast;
@@ -1530,8 +1530,8 @@ namespace InkBlitz3D
         {
             GUI.DrawTexture(new Rect(0f, 0f, Screen.width, Screen.height), _texOverlay);
 
-            float panelW = Mathf.Min(968f, Screen.width - 28f);
-            float panelH = Mathf.Min(688f, Screen.height - 16f);
+            float panelW = Mathf.Min(1160f, Screen.width - 24f);
+            float panelH = Mathf.Min(708f, Screen.height - 16f);
             float x0 = (Screen.width - panelW) * 0.5f;
             float y0 = (Screen.height - panelH) * 0.5f;
 
@@ -1539,7 +1539,7 @@ namespace InkBlitz3D
 
             // Top App Bar (Material 3 Dark Header + Rounded Tonal Action Pills)
             GUI.Label(new Rect(x0 + 22f, y0 + 13f, panelW - 350f, 28f),
-                "<b>InkBlitz 3D — 汎用脳型アーキテクチャ v2.3.1 実験環境</b>", _stTitle);
+                "<b>InkBlitz 3D — 汎用脳型アーキテクチャ v2.3.3 実験環境</b>", _stTitle);
             string infoBtnLabel = _showLegalInfoPage ? "← メニューへ戻る" : "規約・ライセンス・開発情報";
             if (GUI.Button(new Rect(x0 + panelW - 322f, y0 + 12f, 196f, 30f), infoBtnLabel, _showLegalInfoPage ? _stBtnChipSel : _stBtnSub))
             {
@@ -1578,13 +1578,7 @@ namespace InkBlitz3D
             GUILayout.Label("4アリーナ×8脳を並列実行し、DAgger→自律自己対戦で重みとEloを育成して自動保存します。", _stSmall);
             GUILayout.Space(6f);
 
-            GUILayout.BeginHorizontal();
-            GUILayout.Label("ステージ(M):", _stBody, GUILayout.Width(92f), GUILayout.Height(29f));
-            if (GUILayout.Button(uiStageId == 1 ? "● Stage 1: 標準シタデル" : "Stage 1: 標準シタデル", uiStageId == 1 ? _stBtnChipSel : _stBtnSub, GUILayout.Height(29f)))
-                ApplyStageSelection(1);
-            if (GUILayout.Button(uiStageId == 2 ? "● Stage 2: 遮蔽フランク" : "Stage 2: 遮蔽フランク", uiStageId == 2 ? _stBtnChipSel : _stBtnSub, GUILayout.Height(29f)))
-                ApplyStageSelection(2);
-            GUILayout.EndHorizontal();
+            DrawStageSelectorBlock();
             GUILayout.Space(5f);
 
             GUILayout.BeginHorizontal();
@@ -1740,13 +1734,7 @@ namespace InkBlitz3D
             }
 
             GUILayout.Space(5f);
-            GUILayout.BeginHorizontal();
-            GUILayout.Label("ステージ(M):", _stBody, GUILayout.Width(92f), GUILayout.Height(29f));
-            if (GUILayout.Button(uiStageId == 1 ? "● Stage 1: 標準シタデル" : "Stage 1: 標準シタデル", uiStageId == 1 ? _stBtnChipSel : _stBtnSub, GUILayout.Height(29f)))
-                ApplyStageSelection(1);
-            if (GUILayout.Button(uiStageId == 2 ? "● Stage 2: 遮蔽フランク" : "Stage 2: 遮蔽フランク", uiStageId == 2 ? _stBtnChipSel : _stBtnSub, GUILayout.Height(29f)))
-                ApplyStageSelection(2);
-            GUILayout.EndHorizontal();
+            DrawStageSelectorBlock();
 
             GUILayout.Space(6f);
             GUILayout.BeginHorizontal();
@@ -1872,6 +1860,20 @@ namespace InkBlitz3D
                 "ショートカット: [T]学習 [S]観戦 [M]ステージ [P]配色 [G]実況 [F1]戦況 [F3]思考UX [F4]主観 [F5]深度 [F6]世界モデル [F7]脳回路図 [F12]緊急停止", _stSmall);
         }
 
+        private void DrawStageSelectorBlock()
+        {
+            string stageFull = InkBlitzArenaSettings.GetStageDisplayName(uiStageId);
+            GUILayout.Label($"ステージ切替 (M):  <b><color=#A8D4FF>{stageFull}</color></b>", _stBody, GUILayout.Height(21f));
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button(uiStageId == 1 ? "● S1: 標準シタデル" : "S1: 標準シタデル", uiStageId == 1 ? _stBtnChipSel : _stBtnSub, GUILayout.ExpandWidth(true), GUILayout.Height(29f)))
+                ApplyStageSelection(1);
+            if (GUILayout.Button(uiStageId == 2 ? "● S2: 遮蔽フランク" : "S2: 遮蔽フランク", uiStageId == 2 ? _stBtnChipSel : _stBtnSub, GUILayout.ExpandWidth(true), GUILayout.Height(29f)))
+                ApplyStageSelection(2);
+            if (GUILayout.Button(uiStageId == 3 ? "● S3: ポケットスロープ" : "S3: ポケットスロープ", uiStageId == 3 ? _stBtnChipSel : _stBtnSub, GUILayout.ExpandWidth(true), GUILayout.Height(29f)))
+                ApplyStageSelection(3);
+            GUILayout.EndHorizontal();
+        }
+
         private void DrawLegalAndCreditsPage(float x0, float y0, float panelW, float panelH)
         {
             GUI.Label(new Rect(x0 + 18f, y0 + 42f, panelW - 36f, 22f),
@@ -1886,7 +1888,7 @@ namespace InkBlitz3D
             GUILayout.Label("<color=#FFD27F><b>1. 頭脳部・システム開発元 (Developer & Brain Architecture)</b></color>", _stHeader);
             GUILayout.Space(3f);
             GUILayout.Label(
-                "・3D汎用疑似脳アーキテクチャ（Universal Brain 3D v2.3.0）および本実験環境の開発元：<b>Alpha496</b>\n" +
+                "・3D汎用疑似脳アーキテクチャ（Universal Brain 3D v2.3.3）および本実験環境の開発元：<b>Alpha496</b>\n" +
                 "・本ソフトウェアは、海馬空間認知・小脳3D弾道予測・大脳基底核ゲート制御・GWT意識統合・情報幾何学（Φ_G）および睡眠記憶固定化（S-1〜S-4）の統合動作を検証するための非公開技術試験ビルドです。",
                 _stBody);
 

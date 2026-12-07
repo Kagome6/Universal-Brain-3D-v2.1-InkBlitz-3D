@@ -202,10 +202,6 @@ namespace InkBlitz3D
             if (wallsAndCoversRoot == null)
                 return;
 
-            BoxCollider[] boxes = wallsAndCoversRoot.GetComponentsInChildren<BoxCollider>(true);
-            if (boxes == null || boxes.Length == 0)
-                return;
-
             int gw = _settings.gridWidth;
             int gh = _settings.gridHeight;
             float halfW = _settings.arenaWidthX * 0.5f;
@@ -214,6 +210,41 @@ namespace InkBlitz3D
             float cellH = _settings.arenaLengthZ / gh;
             float pxW = _settings.arenaWidthX / Mathf.Max(1, _texW);
             float pxH = _settings.arenaLengthZ / Mathf.Max(1, _texH);
+
+            // For non-rectangular stages (e.g. Stage 3 curved pockets & outer grounded slopes),
+            // mask out-of-bounds void cells so turf coverage & paint strictly stay inside the playable silhouette.
+            if (_settings.stageId == 3)
+            {
+                for (int gz = 0; gz < gh; gz++)
+                {
+                    float lz = -halfL + (gz + 0.5f) * cellH;
+                    int row = gz * gw;
+                    for (int gx = 0; gx < gw; gx++)
+                    {
+                        float lx = -halfW + (gx + 0.5f) * cellW;
+                        if (!ArenaStageBuilder.IsInsideStage3Playable(lx, lz))
+                            _wallBlockedGrid[row + gx] = true;
+                    }
+                }
+                if (_texWallBlocked != null)
+                {
+                    for (int pz = 0; pz < _texH; pz++)
+                    {
+                        float lz = -halfL + (pz + 0.5f) * pxH;
+                        int row = pz * _texW;
+                        for (int px = 0; px < _texW; px++)
+                        {
+                            float lx = -halfW + (px + 0.5f) * pxW;
+                            if (!ArenaStageBuilder.IsInsideStage3Playable(lx, lz))
+                                _texWallBlocked[row + px] = true;
+                        }
+                    }
+                }
+            }
+
+            BoxCollider[] boxes = wallsAndCoversRoot.GetComponentsInChildren<BoxCollider>(true);
+            if (boxes == null || boxes.Length == 0)
+                return;
 
             for (int b = 0; b < boxes.Length; b++)
             {

@@ -108,6 +108,8 @@ namespace InkBlitz3D
                         Collider col = _arenaWallAndCoverColliders[i];
                         if (col == null || !col.enabled || !col.gameObject.activeInHierarchy)
                             continue;
+                        if (col is MeshCollider nonConvexMc && !nonConvexMc.convex)
+                            continue;
 
                         Bounds b = col.bounds;
                         float wx = _arenaOrigin.x + lx;
@@ -156,6 +158,17 @@ namespace InkBlitz3D
                     }
                     lx = Mathf.Clamp(lx, -maxX, maxX);
                     lz = Mathf.Clamp(lz, -maxZ, maxZ);
+                    if (cfg.stageId == 3)
+                    {
+                        float sdf = ArenaStageBuilder.EvalStage3PlayableSdf(lx, lz);
+                        if (sdf > -minClearanceM)
+                        {
+                            Vector2 g = ArenaStageBuilder.EvalStage3SdfGrad(lx, lz);
+                            float pushIn = sdf + minClearanceM + 0.08f;
+                            lx -= g.x * pushIn;
+                            lz -= g.y * pushIn;
+                        }
+                    }
                 }
             }
 

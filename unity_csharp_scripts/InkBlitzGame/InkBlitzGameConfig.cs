@@ -89,12 +89,12 @@ namespace InkBlitz3D
         public float gravityMps2 = 22.0f;
 
         [Header("Health & Ink Tank")]
-        public float maxHp = 100f;
-        public float swimHpRegenPerSec = 35f;
-        public float humanHpRegenPerSec = 6f;
+        public float maxHp = 125f;
+        public float swimHpRegenPerSec = 42f;
+        public float humanHpRegenPerSec = 7.5f;
         public float damageHpRegenDelaySec = 1.0f;          // Delay after taking damage before natural HP regen resumes
         public float enemyInkSlipDps = 15f;
-        public float enemyInkMinHpFloor = 30f;
+        public float enemyInkMinHpFloor = 38f;
         public float swimInkRegenPerSec = 0.48f;
         public float humanInkRegenPerSec = 0.09f;
 
@@ -107,24 +107,24 @@ namespace InkBlitz3D
         public float projectileGravityMps2 = 11.5f;
         public float projectileMaxLifetimeSec = 0.50f;
         public float projectileHitRadiusM = 0.20f;
-        public float shooterDamage = 28f;                  // 4-shot splat (TTK ~0.39s, enables mid-fight dive evade)
+        public float shooterDamage = 28f;                  // 5-shot splat vs 125 HP (TTK ~0.52s, enables mid-fight dive evade & counterplay)
         public float shotSplashRadiusM = 1.15f;
         public float shotDropletRadiusM = 0.50f;
         public float footPaintRadiusM = 0.50f;
 
         [Header("BlitzCore Carrier Cannon")]
-        public float blitzCoreFireIntervalSec = 0.65f;
+        public float blitzCoreFireIntervalSec = 0.78f;     // Heavy carrier cadence: lower duel DPS than main shooter
         public float blitzCoreInkCost = 0.08f;
         public float blitzCoreShotRangeM = 11.8f;
         public float blitzCoreProjectileSpeedMps = 16.0f;
         public float blitzCoreMaxLifetimeSec = 0.72f;
-        public float blitzCoreBlastRadiusM = 2.25f;
-        public float blitzCoreDirectDamage = 90f;
-        public float blitzCoreSplashDamage = 50f;
+        public float blitzCoreBlastRadiusM = 1.85f;        // Tighter blast radius to curb free splash chip behind cover
+        public float blitzCoreDirectDamage = 60f;          // 3-shot direct splat vs 125 HP (2 hits = 120, prevents carrier 1-2 tap dominance)
+        public float blitzCoreSplashDamage = 28f;          // Harassment/turf-clearing splash rather than 2-shot splash kill
 
         [Header("Match, Respawn & BlitzCore Rules")]
         public float matchDurationSec = 90f;
-        public float respawnDurationSec = 2.0f;            // 1v1 balanced respawn (allows goal-line last stand)
+        public float respawnDurationSec = 1.35f;           // Faster respawn so losing initial mid duel still allows goal-line defense
         public float blitzCoreShieldMaxHp = 280f;          // 7 shooter hits solo (prevents 0.5s coin-flip insta-pop)
         public float blitzCoreShieldPopFuseSec = 0.45f;    // Swelling detonation warning window before burst
         public float blitzCoreShieldPopRadiusM = 3.0f;
@@ -190,21 +190,50 @@ namespace InkBlitz3D
         public Vector3 deflectOrbSELocal = new Vector3(10.45f, 1.325f, -5.8f);
         public Vector3 deflectOrbNWLocal = new Vector3(-10.45f, 1.325f, 5.8f);
 
+        public const int MaxStageId = 3;
+
         public static string GetStageDisplayName(int id)
         {
-            return id == 2 ? "Stage 2: 遮蔽ツインフランク" : "Stage 1: 標準シタデル";
+            if (id == 2) return "Stage 2: 遮蔽ツインフランク";
+            if (id == 3) return "Stage 3: ポケット＆接地スロープ";
+            return "Stage 1: 標準シタデル";
         }
 
         public static string GetStageShortName(int id)
         {
-            return id == 2 ? "S2:遮蔽ツインフランク" : "S1:標準シタデル";
+            if (id == 2) return "S2:遮蔽ツインフランク";
+            if (id == 3) return "S3:ポケットスロープ";
+            return "S1:標準シタデル";
         }
 
         public void ApplyStagePreset(int targetStageId)
         {
-            stageId = (targetStageId == 2) ? 2 : 1;
-            if (stageId == 2)
+            stageId = Mathf.Clamp(targetStageId, 1, MaxStageId);
+            if (stageId == 3)
             {
+                arenaWidthX = 36f;
+                arenaLengthZ = 54f;
+                gridWidth = 90;
+                gridHeight = 135;
+                visualTexSubdivisions = 5; // 450x675 crisp matte texels covering elongated arena, curved pockets & outer slopes
+                // Spawns sit right beside each team's own pocket entrance (Team A = SE defending South pocket neck at +X, Team B = NW defending North pocket neck at -X)
+                teamASpawnLocal = new Vector3(7.2f, 0.25f, -8.8f);
+                teamBSpawnLocal = new Vector3(-7.2f, 0.25f, 8.8f);
+                teamASupportSpawnLocal = new Vector3(5.6f, 0.20f, -7.8f);
+                teamBSupportSpawnLocal = new Vector3(-5.6f, 0.20f, 7.8f);
+                teamAPedestalLocal = new Vector3(-5.0f, 0.83f, -19.6f);
+                teamBPedestalLocal = new Vector3(5.0f, 0.83f, 19.6f);
+                deflectOrbSELocal = new Vector3(15.8f, 1.28f, -8.0f);
+                deflectOrbNWLocal = new Vector3(-15.8f, 1.28f, 8.0f);
+                blitzCoreIdleResetSec = 14.0f;
+            }
+            else if (stageId == 2)
+            {
+                arenaWidthX = 24f;
+                arenaLengthZ = 32f;
+                gridWidth = 72;
+                gridHeight = 96;
+                visualTexSubdivisions = 8;
                 teamASpawnLocal = new Vector3(-7.2f, 0.65f, -13.6f);
                 teamBSpawnLocal = new Vector3(7.2f, 0.65f, 13.6f);
                 teamASupportSpawnLocal = new Vector3(-4.8f, 0.65f, -12.6f);
@@ -217,6 +246,11 @@ namespace InkBlitz3D
             }
             else
             {
+                arenaWidthX = 24f;
+                arenaLengthZ = 32f;
+                gridWidth = 72;
+                gridHeight = 96;
+                visualTexSubdivisions = 8;
                 teamASpawnLocal = new Vector3(-8.8f, 0.65f, -13.6f);
                 teamBSpawnLocal = new Vector3(8.8f, 0.65f, 13.6f);
                 teamASupportSpawnLocal = new Vector3(-6.6f, 0.65f, -12.4f);

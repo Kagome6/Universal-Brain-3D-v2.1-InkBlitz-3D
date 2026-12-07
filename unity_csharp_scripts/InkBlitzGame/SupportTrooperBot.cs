@@ -188,6 +188,13 @@ namespace InkBlitz3D
             {
                 // Mode A: ESCORT VANGUARD — lead 3.4m ahead-and-aside of friendly BlitzCore carrier toward enemy goal!
                 Vector3 atkGoalWorld = arenaOrigin + ((agent.teamId > 0) ? cfg.teamBPedestalLocal : cfg.teamAPedestalLocal);
+                if (cfg.stageId == 3)
+                {
+                    // On Stage 3, guide vanguard toward enemy pocket neck (-4.4s, +11.6s) before entering hooked pocket
+                    Vector3 carrierLoc = allyCarrier.transform.position - arenaOrigin;
+                    if (carrierLoc.z * s < 13.5f && Mathf.Abs(carrierLoc.x) < 10.0f)
+                        atkGoalWorld = arenaOrigin + new Vector3(-4.4f * s, 0f, 11.6f * s);
+                }
                 Vector3 toGoal = atkGoalWorld - allyCarrier.transform.position;
                 toGoal.y = 0f;
                 Vector3 fwd = toGoal.sqrMagnitude > 1e-4f ? toGoal.normalized : new Vector3(0f, 0f, s);
@@ -197,21 +204,32 @@ namespace InkBlitz3D
             }
             else if (enemyCarrier != null)
             {
-                // Mode B: CITADEL GATEKEEPER — hold open plaza before home Citadel ramp (`(4.6s, 0, -6.4s)`)
-                Vector3 gateSpot = arenaOrigin + new Vector3(4.6f * s, 0f, -6.4f * s);
-                rawMoveTarget = gateSpot;
+                // Mode B: CITADEL / POCKET GATEKEEPER
+                if (cfg.stageId == 3)
+                {
+                    Vector3 enemyLoc = enemyCarrier.transform.position - arenaOrigin;
+                    // If enemy carrier already breached our hooked pocket, intercept beside pocket island; otherwise lock the pocket neck!
+                    rawMoveTarget = (enemyLoc.z * s < -13.5f)
+                        ? arenaOrigin + new Vector3(-1.4f * s, 0f, -16.8f * s)
+                        : arenaOrigin + new Vector3(4.2f * s, 0f, -11.6f * s);
+                }
+                else
+                {
+                    Vector3 gateSpot = arenaOrigin + new Vector3(4.6f * s, 0f, -6.4f * s);
+                    rawMoveTarget = gateSpot;
+                }
                 moveSpeedScale = 0.92f;
             }
             else
             {
                 // Mode C: FRONTLINE PATROL & RETREAT-TURF PAINTER — 3 wide-open symmetric waypoints
                 isPatrolling = true;
-                Vector3 wp = GetPatrolWaypointWorld(arenaOrigin, s, _patrolIdx);
+                Vector3 wp = GetPatrolWaypointWorld(arenaOrigin, s, _patrolIdx, cfg.stageId);
                 Vector2 flatDelta = new Vector2(wp.x - agent.transform.position.x, wp.z - agent.transform.position.z);
                 if (flatDelta.magnitude <= 1.55f)
                 {
                     AdvancePatrolWaypoint();
-                    wp = GetPatrolWaypointWorld(arenaOrigin, s, _patrolIdx);
+                    wp = GetPatrolWaypointWorld(arenaOrigin, s, _patrolIdx, cfg.stageId);
                 }
                 rawMoveTarget = wp;
                 moveSpeedScale = 0.85f;
@@ -375,8 +393,18 @@ namespace InkBlitz3D
             return Mathf.Abs(Mathf.DeltaAngle(_smoothedYawDeg, desiredYawDeg));
         }
 
-        private static Vector3 GetPatrolWaypointWorld(Vector3 arenaOrigin, float s, int idx)
+        private static Vector3 GetPatrolWaypointWorld(Vector3 arenaOrigin, float s, int idx, int stageId = 1)
         {
+            if (stageId == 3)
+            {
+                // Stage 3 elongated central plaza -> side slope mouth -> home hooked pocket neck entrance
+                switch (idx)
+                {
+                    case 0: return arenaOrigin + new Vector3(-6.8f * s, 0f, -3.5f * s);
+                    case 1: return arenaOrigin + new Vector3(0.0f, 0f, -7.2f * s);
+                    default: return arenaOrigin + new Vector3(4.6f * s, 0f, -11.2f * s);
+                }
+            }
             // Wide-open symmetric plaza waypoints >= 2.0m clear of all cover blocks and ramp side lips!
             switch (idx)
             {
@@ -393,6 +421,17 @@ namespace InkBlitz3D
             Vector3 loc = worldPt - arenaOrigin;
             loc.x = Mathf.Clamp(loc.x, -maxX, maxX);
             loc.z = Mathf.Clamp(loc.z, -maxZ, maxZ);
+            if (cfg.stageId == 3)
+            {
+                float sdf = ArenaStageBuilder.EvalStage3PlayableSdf(loc.x, loc.z);
+                if (sdf > -1.05f)
+                {
+                    Vector2 g = ArenaStageBuilder.EvalStage3SdfGrad(loc.x, loc.z);
+                    float pushIn = sdf + 1.15f;
+                    loc.x -= g.x * pushIn;
+                    loc.z -= g.y * pushIn;
+                }
+            }
             return arenaOrigin + loc;
         }
 

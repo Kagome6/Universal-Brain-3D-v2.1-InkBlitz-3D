@@ -29,7 +29,7 @@ namespace InkBlitz3D
         public Material templateDeflectShieldMaterial;
 
         [Header("Live Gameplay State (Read-Only)")]
-        public float hp = 100f;
+        public float hp = 125f;
         public float inkTank01 = 1.0f;
         [UnityEngine.Serialization.FormerlySerializedAs("isSquidForm")]
         public bool isDiveForm = false;
@@ -102,7 +102,7 @@ namespace InkBlitz3D
             }
         }
         public float EffectiveMaxHp => (_settings == null)
-            ? 100f
+            ? 125f
             : Mathf.Max(1f, IsScriptedSupportBot ? _settings.supportBotMaxHp : _settings.maxHp);
 
         public float HazardLevel01
