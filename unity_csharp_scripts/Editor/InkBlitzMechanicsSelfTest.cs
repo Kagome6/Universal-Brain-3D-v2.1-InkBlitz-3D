@@ -827,7 +827,8 @@ namespace InkBlitz3D.Editor
                 Assert(swimDistHalfSec >= 2.95f && swimDistHalfSec <= 3.38f,
                     $"Expected 0.5s swim distance ~3.18m (6.36 m/s), got {swimDistHalfSec:F3}m");
 
-                // 20c. Main Shooter ~8.5m Horizontal Range Cap & 4-Hit Splat (28 dmg x 4 = 112)
+                // 20c. Main Shooter ~8.5m Horizontal Range Cap, 5-Hit Splat (28 dmg x 5 = 140 vs 125 HP),
+                //      Faster 1.35s Respawn, & Nerfed BlitzCore Cannon (60 direct dmg = 3-hit splat vs 125 HP)
                 arena.projectileManager.ClearAll();
                 agA.ResetForNewMatch();
                 agB.ResetForNewMatch();
@@ -846,20 +847,38 @@ namespace InkBlitz3D.Editor
                 TeleportAgent(agB, midTarget);
                 Physics.SyncTransforms();
                 Vector3 midAim = (midTarget + Vector3.up * 1.10f - (shootOrig + Vector3.up * 1.18f)).normalized;
-                for (int s = 0; s < 3; s++)
+                for (int s = 0; s < 4; s++)
                 {
                     arena.projectileManager.SpawnProjectile(agA, shootOrig + Vector3.up * 1.18f, midAim, isBlitzCoreBlast: false);
                     for (int t = 0; t < 24; t++)
                         arena.projectileManager.StepProjectiles(1f / 60f);
                 }
-                Assert(!agB.isRespawning && Mathf.Approximately(agB.hp, settings.maxHp - 3f * settings.shooterDamage),
-                    $"Expected 3 shooter hits (3x28=84) to leave target alive at 16 HP, got hp={agB.hp:F1}, resp={agB.isRespawning}");
+                Assert(!agB.isRespawning && Mathf.Approximately(agB.hp, settings.maxHp - 4f * settings.shooterDamage),
+                    $"Expected 4 shooter hits (4x28=112) to leave target alive at {settings.maxHp - 4f * settings.shooterDamage:F1} HP, got hp={agB.hp:F1}, resp={agB.isRespawning}");
                 arena.projectileManager.SpawnProjectile(agA, shootOrig + Vector3.up * 1.18f, midAim, isBlitzCoreBlast: false);
                 for (int t = 0; t < 24; t++)
                     arena.projectileManager.StepProjectiles(1f / 60f);
-                Assert(agB.isRespawning, "Expected 4th shooter hit (4x28=112) to splat target!");
-                Assert(agB.RespawnTimeRemaining <= 2.05f && agB.RespawnTimeRemaining >= 1.90f,
-                    $"Expected balanced 2.0s respawn timer, got {agB.RespawnTimeRemaining:F2}s");
+                Assert(agB.isRespawning, "Expected 5th shooter hit (5x28=140 >= 125 HP) to splat target!");
+                Assert(Mathf.Abs(agB.RespawnTimeRemaining - settings.respawnDurationSec) <= 0.08f,
+                    $"Expected balanced {settings.respawnDurationSec:F2}s respawn timer, got {agB.RespawnTimeRemaining:F2}s");
+
+                // Nerfed BlitzCore Carrier Cannon direct-hit check: 2 direct hits (2x60=120 < 125 HP) leave target alive; 3rd splats
+                arena.projectileManager.ClearAll();
+                agB.ResetForNewMatch();
+                TeleportAgent(agB, midTarget);
+                Physics.SyncTransforms();
+                for (int s = 0; s < 2; s++)
+                {
+                    arena.projectileManager.SpawnProjectile(agA, shootOrig + Vector3.up * 1.18f, midAim, isBlitzCoreBlast: true);
+                    for (int t = 0; t < 30; t++)
+                        arena.projectileManager.StepProjectiles(1f / 60f);
+                }
+                Assert(!agB.isRespawning && Mathf.Approximately(agB.hp, settings.maxHp - 2f * settings.blitzCoreDirectDamage),
+                    $"Expected 2 BlitzCore direct hits (2x{settings.blitzCoreDirectDamage:F0}) to leave target alive at {settings.maxHp - 2f * settings.blitzCoreDirectDamage:F1} HP, got hp={agB.hp:F1}, resp={agB.isRespawning}");
+                arena.projectileManager.SpawnProjectile(agA, shootOrig + Vector3.up * 1.18f, midAim, isBlitzCoreBlast: true);
+                for (int t = 0; t < 30; t++)
+                    arena.projectileManager.StepProjectiles(1f / 60f);
+                Assert(agB.isRespawning, "Expected 3rd BlitzCore direct hit to splat target!");
 
                 // 20d. BlitzCore 280HP Shield + 0.45s Swelling Detonation Fuse + EnemyAreaHazard (-3.0) Warning + Physical Pushback
                 agB.ResetForNewMatch();
@@ -882,7 +901,7 @@ namespace InkBlitz3D.Editor
                     rm.StepBlitzCore(1f / 60f, arena);
                 Assert(rm.State == BlitzCoreState.PickupReady && !rm.IsDetonationFuseActive,
                     "Expected BlitzCore to burst into PickupReady after 0.45s fuse!");
-                Debug.Log($"[PASS] SelfTest 20/21: Dive 4.0s breath limit, walk({walkDistHalfSec * 2f:F2}m/s)/swim({swimDistHalfSec * 2f:F2}m/s), ~8.5m 4-hit shooter, & 280HP 0.45s BlitzCore fuse verified.");
+                Debug.Log($"[PASS] SelfTest 20/21: Dive 4.0s breath limit, walk({walkDistHalfSec * 2f:F2}m/s)/swim({swimDistHalfSec * 2f:F2}m/s), ~8.5m 5-hit shooter, {settings.respawnDurationSec:F2}s respawn, 3-hit BlitzCore cannon, & 280HP 0.45s BlitzCore fuse verified.");
 
                 // Check 21: Submerged Low-Profile Hitbox + 16x16 Foveal Stealth Transparency + 1.0s Post-Damage HP Regen Delay
                 arena.projectileManager.ClearAll();
@@ -980,25 +999,27 @@ namespace InkBlitz3D.Editor
                 agA.inkTank01 = 0.25f;
                 agA.ApplyExternalCommand(stealthPosA, 0.3f, UniversalBrainBridge3D.VERB_IDLE_OBSERVE, 0f, 0f, commitOpen: false);
                 agA.StepAgent(1f / 60f);
-                agA.TakeDamage(56f); // 2 shooter hits -> 44 HP, 1.0s regen delay!
-                Assert(Mathf.Approximately(agA.hp, 44f) && agA.HpRegenDelayRemaining >= 0.99f,
-                    $"Expected 44 HP & 1.0s regen delay right after TakeDamage(56), got hp={agA.hp:F1}, delay={agA.HpRegenDelayRemaining:F2}s");
+                float expectedPostHitHp = settings.maxHp - 56f;
+                agA.TakeDamage(56f); // 2 shooter hits -> (maxHp - 56) HP, 1.0s regen delay!
+                Assert(Mathf.Approximately(agA.hp, expectedPostHitHp) && agA.HpRegenDelayRemaining >= 0.99f,
+                    $"Expected {expectedPostHitHp:F1} HP & 1.0s regen delay right after TakeDamage(56), got hp={agA.hp:F1}, delay={agA.HpRegenDelayRemaining:F2}s");
 
                 for (int t = 0; t < 48; t++) // 0.80s (< 1.0s delay) submerged in friendly ink
                     agA.StepAgent(1f / 60f);
-                Assert(Mathf.Approximately(agA.hp, 44f),
+                Assert(Mathf.Approximately(agA.hp, expectedPostHitHp),
                     $"Expected 0 HP healed during first 0.80s post-damage delay even while submerged, got hp={agA.hp:F2}!");
                 Assert(agA.InkTank01 > 0.55f,
                     $"Expected ink tank to still refill normally while submerged during HP delay, got tank={agA.InkTank01:F2}");
 
-                for (int t = 0; t < 60; t++) // +1.00s (1.80s total > 1.0s delay) -> ~0.80s of 35 HP/s swim regen (~+28 HP -> ~72 HP)
+                for (int t = 0; t < 60; t++) // +1.00s (1.80s total > 1.0s delay) -> ~0.80s of swim regen
                     agA.StepAgent(1f / 60f);
-                Assert(agA.HpRegenDelayRemaining <= 0f && agA.hp >= 68f,
-                    $"Expected rapid swim HP recovery (>= 68 HP) once 1.0s post-damage delay expires, got hp={agA.hp:F1}");
+                float expectedMinRecoveredHp = expectedPostHitHp + settings.swimHpRegenPerSec * 0.65f;
+                Assert(agA.HpRegenDelayRemaining <= 0f && agA.hp >= expectedMinRecoveredHp,
+                    $"Expected rapid swim HP recovery (>= {expectedMinRecoveredHp:F1} HP) once 1.0s post-damage delay expires, got hp={agA.hp:F1}");
 
                 supA.gameObject.SetActive(true);
                 supB.gameObject.SetActive(true);
-                Debug.Log($"[PASS] SelfTest 21/22: Submerged low-profile hitbox, foveal stealth transparency (0 leak vs {visibleHostileTexels} vis), & 1.0s HP regen delay (0.8s->44HP, 1.8s->{agA.hp:F1}HP) verified.");
+                Debug.Log($"[PASS] SelfTest 21/22: Submerged low-profile hitbox, foveal stealth transparency (0 leak vs {visibleHostileTexels} vis), & 1.0s HP regen delay (0.8s->{expectedPostHitHp:F0}HP, 1.8s->{agA.hp:F1}HP) verified.");
 
                 // =========================================================================
                 // 22. World-Model Mini-HUD (`03 WORLD MODEL` / `UBWM`) & Square Glowing
@@ -1310,10 +1331,74 @@ namespace InkBlitz3D.Editor
                 Assert(hitBaffleN && bHitN.collider != null && bHitN.collider.name.Contains("Baffle_Central"),
                     $"Expected Stage 2 central sightline (0,+9)->(0,0) to hit Baffle_Central_N, got hit={hitBaffleN}");
 
+                // Check 24b: Stage 3 ("Organic Curved Goal Pockets & Grounded Outer Slopes", stageId = 3)
+                arena.RebuildArenaForStage(3);
+                Physics.SyncTransforms();
+                Assert(arena.settings.stageId == 3 && agA.brainBridge.stageId == 3 && agB.brainBridge.stageId == 3,
+                    $"Expected stageId == 3 across arena & brain bridges after RebuildArenaForStage(3), got arena={arena.settings.stageId}, brA={agA.brainBridge.stageId}");
+                Assert(Mathf.Approximately(arena.settings.arenaWidthX, 36f) && Mathf.Approximately(arena.settings.arenaLengthZ, 54f),
+                    $"Expected Stage 3 dimensions 36x54m, got {arena.settings.arenaWidthX}x{arena.settings.arenaLengthZ}");
+                AssertSymmetryXZ(arena.settings.teamASpawnLocal, arena.settings.teamBSpawnLocal, "Stage3 MainSpawn");
+                Assert(arena.settings.teamASpawnLocal.x > 5.0f && arena.settings.teamASpawnLocal.z < -6.0f,
+                    $"Expected Stage 3 Team A spawn on SE corner defending South pocket entrance, got {arena.settings.teamASpawnLocal}");
+                AssertSymmetryXZ(arena.settings.teamAPedestalLocal, arena.settings.teamBPedestalLocal, "Stage3 Pedestal");
+                AssertSymmetryXZ(arena.settings.deflectOrbSELocal, arena.settings.deflectOrbNWLocal, "Stage3 DeflectOrb");
+
+                float minNormS3 = 1.0f;
+                Vector2 minNormPtS3 = Vector2.zero;
+                float maxSymErrS3 = 0f;
+                float maxSdfSymErrS3 = 0f;
+                for (int gz = -54; gz <= 54; gz++)
+                {
+                    float lz = gz * 0.5f;
+                    for (int gx = -36; gx <= 36; gx++)
+                    {
+                        float lx = gx * 0.5f;
+                        float dPos = ArenaStageBuilder.EvalStage3PlayableSdf(lx, lz);
+                        float dNeg = ArenaStageBuilder.EvalStage3PlayableSdf(-lx, -lz);
+                        maxSdfSymErrS3 = Mathf.Max(maxSdfSymErrS3, Mathf.Abs(dPos - dNeg));
+                        if (dPos > 0.0f) continue;
+
+                        float hPos = ArenaStageBuilder.SampleTerrainHeightLocal(lx, lz, arena.settings);
+                        float hNeg = ArenaStageBuilder.SampleTerrainHeightLocal(-lx, -lz, arena.settings);
+                        maxSymErrS3 = Mathf.Max(maxSymErrS3, Mathf.Abs(hPos - hNeg));
+                        Vector3 nrm = ArenaStageBuilder.SampleTerrainNormalLocal(lx, lz, arena.settings);
+                        if (nrm.y < minNormS3)
+                        {
+                            minNormS3 = nrm.y;
+                            minNormPtS3 = new Vector2(lx, lz);
+                        }
+                    }
+                }
+                Assert(maxSdfSymErrS3 < 1e-4f, $"Expected exact 180-deg SDF symmetry on Stage 3, got maxSdfSymErr={maxSdfSymErrS3}");
+                Assert(maxSymErrS3 < 1e-4f, $"Expected exact 180-deg heightfield symmetry on Stage 3, got maxSymErr={maxSymErrS3}");
+                Assert(minNormS3 >= 0.78f, $"Expected C2-smooth walkable grounded slopes on Stage 3 (minNormalY >= 0.78), got {minNormS3:F3} at {minNormPtS3}");
+
+                float hSlopeCrestW = ArenaStageBuilder.SampleTerrainHeightLocal(-15.7f, 13.8f, arena.settings);
+                float hSlopeGateW = ArenaStageBuilder.SampleTerrainHeightLocal(-9.2f, -2.0f, arena.settings);
+                Assert(ArenaStageBuilder.IsInsideStage3Playable(-15.7f, 13.8f) && hSlopeCrestW >= 1.15f && hSlopeGateW <= 0.15f,
+                    $"Expected grounded curved outer slope to rise smoothly from gate ({hSlopeGateW:F2}m) to crest ({hSlopeCrestW:F2}m)!");
+                Assert(!ArenaStageBuilder.IsInsideStage3Playable(2.5f, 14.2f) && !ArenaStageBuilder.IsInsideStage3Playable(-12.2f, 8.0f),
+                    "Expected Stage 3 non-rectangular cutouts (hook pocket neck notch & outer slope void slit) to be exterior.");
+
+                Assert(root.transform.Find("WallsAndCovers/Wall_Stage3_Perimeter") != null
+                    && root.transform.Find("WallsAndCovers/PocketIsland_S") != null
+                    && root.transform.Find("WallsAndCovers/PocketIsland_N") != null,
+                    "Expected Stage 3 curved perimeter wall & oval pocket islands present.");
+
+                // Direct rush across the north hook pocket notch (from center-east toward NE goal tip +5.0,+19.6) must be blocked by curved perimeter wall
+                Vector3 rayS3From = root.transform.position + new Vector3(4.2f, 1.35f, 9.5f);
+                Vector3 rayS3To = root.transform.position + new Vector3(4.2f, 1.35f, 17.5f);
+                bool hitPocketWall = Physics.Raycast(rayS3From, (rayS3To - rayS3From).normalized, out RaycastHit pwHit, 8.0f);
+                Assert(hitPocketWall && pwHit.collider != null && pwHit.collider.name.Contains("Wall_Stage3_Perimeter"),
+                    $"Expected Stage 3 direct rush across hook notch to be blocked by Wall_Stage3_Perimeter, got hit={hitPocketWall} ({(pwHit.collider != null ? pwHit.collider.name : "none")})");
+                string pocketWallHitName = pwHit.collider.name;
+
                 arena.RebuildArenaForStage(1);
                 Physics.SyncTransforms();
-                Assert(arena.settings.stageId == 1 && agA.brainBridge.stageId == 1, "Expected clean round-trip back to Stage 1.");
-                Debug.Log($"[PASS] SelfTest 24/25: Stage 2 Occluded Twin-Flank verified (minNormY={minNormS2:F3}, maxSymErr={maxSymErrS2:E2}, BaffleHit='{baffleHitName}').");
+                Assert(arena.settings.stageId == 1 && agA.brainBridge.stageId == 1 && Mathf.Approximately(arena.settings.arenaWidthX, 24f) && Mathf.Approximately(arena.settings.arenaLengthZ, 32f),
+                    "Expected clean round-trip back to Stage 1 (24x32m).");
+                Debug.Log($"[PASS] SelfTest 24/25: Stage 2 (minNormY={minNormS2:F3}, BaffleHit='{baffleHitName}') & Stage 3 Organic Curved Pocket+GroundedSlope (36x54m, minNormY={minNormS3:F3}, slope={hSlopeGateW:F2}->{hSlopeCrestW:F2}m, WallHit='{pocketWallHitName}') verified.");
 
                 // Check 25: Interior-Only Obstacle Wall Bingham Viscous Fluid, Outer Wall Exclusion & Training-Mode Bypass
                 Assert(arena.wallFluidSystem != null && arena.wallFluidSystem.RegisteredObstacleCount >= 8,
@@ -1331,19 +1416,34 @@ namespace InkBlitz3D.Editor
                 Assert(covCol != null && arena.wallFluidSystem.IsRegisteredObstacle(covCol),
                     "Expected interior obstacle 'Cover_CenterSE' registered for Bingham wall fluid!");
 
+                testCoord.baseTcpPort = 50055;
+                int safePortBlock = testCoord.EnsureBindablePortBlock();
+                Assert(safePortBlock >= 1024 && safePortBlock < 49152,
+                    $"Expected EnsureBindablePortBlock to relocate ephemeral port 50055 into safe <49152 block, got {safePortBlock}");
+
                 testCoord.sessionMode = BrainSessionRunMode.SingleArenaSelfPlaySpectate;
                 arena.wallFluidSystem.ResetAllFluid();
                 Assert(arena.wallFluidSystem.ShouldSimulateVisualFluid() && arena.wallFluidSystem.ActiveWetObstacleCount == 0,
                     "Expected visual wall fluid active & clean at Spectate start.");
 
-                Vector3 hitFaceWorld = covCheck.TransformPoint(new Vector3(0f, 0.18f, -0.5f));
+                Vector3 hitFaceWorld = covCheck.TransformPoint(new Vector3(0f, 0.22f, -0.5f));
                 Vector3 hitOutNormal = covCheck.TransformDirection(Vector3.back);
                 bool hitAccepted = arena.wallFluidSystem.OnEnvironmentImpact(
-                    covCol, hitFaceWorld, hitOutNormal, -hitOutNormal * 18f, teamId: 1, splashRadiusM: 1.1f, isBlast: false);
+                    covCol, hitFaceWorld, hitOutNormal, -hitOutNormal * 18f, teamId: 1, splashRadiusM: 1.15f, isBlast: true);
                 Assert(hitAccepted && arena.wallFluidSystem.ActiveWetObstacleCount == 1,
                     "Expected direct shot on interior obstacle wall to wet obstacle surface.");
-                for (int fStep = 0; fStep < 24; fStep++)
+                float meanRowImpact = arena.wallFluidSystem.GetObstacleMassWeightedMeanRow(covCol);
+                float fluidityImpact = arena.wallFluidSystem.GetObstacleMeanFluidity(covCol);
+                Assert(meanRowImpact > 4.0f && fluidityImpact > 0.55f,
+                    $"Expected fresh impact high shear fluidity (>0.55) & valid wall row, got row={meanRowImpact:F2}, phi={fluidityImpact:F3}");
+                for (int fStep = 0; fStep < 72; fStep++) // 1.2s of gravitational slump + fractional gelation
                     arena.wallFluidSystem.StepVisualFluid(1f / 60f);
+                float meanRowAfter = arena.wallFluidSystem.GetObstacleMassWeightedMeanRow(covCol);
+                float fluidityAfter = arena.wallFluidSystem.GetObstacleMeanFluidity(covCol);
+                Assert(meanRowAfter < meanRowImpact - 0.50f,
+                    $"Expected genuine physical downward ink advection on obstacle wall: row {meanRowImpact:F2} -> {meanRowAfter:F2}");
+                Assert(fluidityAfter < fluidityImpact * 0.60f && fluidityAfter > 0.02f,
+                    $"Expected fractional thixotropic recovery + non-zero tail: phi {fluidityImpact:F3} -> {fluidityAfter:F3}");
 
                 Transform northWallTr = root.transform.Find("WallsAndCovers/Wall_North");
                 Collider northCol = northWallTr.GetComponent<Collider>();
@@ -1467,6 +1567,164 @@ namespace InkBlitz3D.Editor
         {
             float err = Mathf.Abs(a.x + b.x) + Mathf.Abs(a.z + b.z);
             Assert(err < 1e-4f, $"{label} not 180-deg symmetric: a={a}, b={b}");
+        }
+
+        [MenuItem("InkBlitzLab/Preview Stage 3 Snapshots")]
+        public static void CaptureStage3PreviewSnapshots()
+        {
+            GameObject root = null;
+            GameObject camGo = null;
+            GameObject lightGo = null;
+            RenderTexture rt = null;
+            Texture2D tex = null;
+            try
+            {
+                var settings = new InkBlitzArenaSettings();
+                settings.ApplyStagePreset(3);
+                Vector3 origin = new Vector3(450f, 0f, 0f);
+                root = CreateTempArenaObject("Stage3_Preview_Temp", origin, settings, out InkBlitzArenaInstance arena);
+                arena.RebuildArenaForStage(3);
+                Physics.SyncTransforms();
+
+                lightGo = new GameObject("Stage3_Preview_Light");
+                var dl = lightGo.AddComponent<Light>();
+                dl.type = LightType.Directional;
+                dl.intensity = 1.25f;
+                dl.color = new Color(1.0f, 0.98f, 0.94f, 1f);
+                lightGo.transform.rotation = Quaternion.Euler(52f, -32f, 0f);
+
+                camGo = new GameObject("Stage3_Preview_Cam");
+                var cam = camGo.AddComponent<Camera>();
+                cam.clearFlags = CameraClearFlags.SolidColor;
+                cam.backgroundColor = new Color(0.11f, 0.13f, 0.16f, 1f);
+                cam.fieldOfView = 45f;
+                cam.nearClipPlane = 0.5f;
+                cam.farClipPlane = 200f;
+
+                int w = 1280, h = 720;
+                rt = new RenderTexture(w, h, 24, RenderTextureFormat.ARGB32);
+                tex = new Texture2D(w, h, TextureFormat.RGB24, false);
+                cam.targetTexture = rt;
+
+                string outDir = @"C:\Users\user\.gemini\antigravity\brain\9706ecbc-8237-4fe8-90b2-9cd95167434a\scratch";
+                System.IO.Directory.CreateDirectory(outDir);
+
+                void Snap(Vector3 camOffset, string filename)
+                {
+                    camGo.transform.position = origin + camOffset;
+                    camGo.transform.LookAt(origin + Vector3.up * 0.6f, Vector3.up);
+                    cam.Render();
+                    RenderTexture.active = rt;
+                    tex.ReadPixels(new Rect(0, 0, w, h), 0, 0);
+                    tex.Apply();
+                    RenderTexture.active = null;
+                    System.IO.File.WriteAllBytes(System.IO.Path.Combine(outDir, filename), tex.EncodeToPNG());
+                }
+
+                // 1. Isometric overview showing elongated central arena, curved hook pockets & grounded curved outer slopes
+                Snap(new Vector3(-32f, 40f, -34f), "stage3_iso.png");
+                // 2. Near top-down blueprint comparison view (with Team A blue SE spawn & Team B yellow NW spawn clearly visible!)
+                Snap(new Vector3(0.01f, 68f, -1.5f), "stage3_top.png");
+                // 3. Low side-angle view proving outer slopes are solid/grounded down to foundation (zero floating!)
+                Snap(new Vector3(-36f, 11f, 6f), "stage3_side.png");
+
+                // 4. Live physical simulation check: Yellow HeuristicSparringBot (teamId=-1) carrying BlitzCore from South pocket entrance
+                //    through the pocket island bottleneck all the way to Team A pedestal (-5.0, -19.6) without stalling!
+                InkBlitzPlayerAgent botB = arena.agents[1];
+                var sparring = botB.gameObject.AddComponent<HeuristicSparringBot>();
+                sparring.agent = botB;
+                sparring.enableHeuristicBot = true;
+                sparring.yieldWhenBrainConnected = false;
+
+                // Create simple visible yellow sphere on botB so we can visually track it in the 3-frame motion check
+                GameObject marker = GameObject.CreatePrimitive(PrimitiveType.Sphere);
+                marker.transform.SetParent(botB.transform, false);
+                marker.transform.localPosition = new Vector3(0f, 0.9f, 0f);
+                marker.transform.localScale = Vector3.one * 1.15f;
+                var mCol = marker.GetComponent<Collider>();
+                if (mCol != null) UnityEngine.Object.DestroyImmediate(mCol);
+                var mRen = marker.GetComponent<MeshRenderer>();
+                if (mRen != null)
+                {
+                    Shader sh = Shader.Find("Universal Render Pipeline/Lit") ?? Shader.Find("Standard");
+                    var yMat = new Material(sh);
+                    InkBlitzInkPalettes.ApplyMatteColor(yMat, new Color(1.0f, 0.85f, 0.12f, 1f));
+                    mRen.sharedMaterial = yMat;
+                }
+
+                // Pop BlitzCore at center, let Yellow botB pick it up, then teleport botB to South pocket entrance (+4.2, -12.2)
+                TeleportAgent(arena.agents[0], origin + new Vector3(-7.2f, 0.3f, 8.0f)); // Keep blue agent out of the way
+                arena.blitzCore.ApplyShieldDamage(botB, arena.settings.blitzCoreShieldMaxHp + 20f, arena, immediatePop: true);
+                TeleportAgent(botB, arena.blitzCore.transform.position);
+                botB.ApplyExternalCommand(arena.blitzCore.transform.position, 1.0f, UniversalBrainBridge3D.VERB_APPROACH_HOVER, Mathf.PI, 0f);
+                arena.SimulateStep(1f / 60f);
+                Vector3 startWorld = origin + new Vector3(4.2f, ArenaStageBuilder.SampleTerrainHeightLocal(4.2f, -12.2f, arena.settings) + 0.05f, -12.2f);
+                TeleportAgent(botB, startWorld);
+                arena.SimulateStep(1f / 60f);
+
+                // Close-up camera looking directly at South hooked pocket & oval island (matching user's screenshot angle!)
+                void SnapPocketClose(string filename)
+                {
+                    Vector3 pocketFocus = origin + new Vector3(0.2f, 0.6f, -17.5f);
+                    camGo.transform.position = origin + new Vector3(0.5f, 15.5f, -6.5f);
+                    camGo.transform.LookAt(pocketFocus, Vector3.up);
+                    cam.Render();
+                    RenderTexture.active = rt;
+                    tex.ReadPixels(new Rect(0, 0, w, h), 0, 0);
+                    tex.Apply();
+                    RenderTexture.active = null;
+                    System.IO.File.WriteAllBytes(System.IO.Path.Combine(outDir, filename), tex.EncodeToPNG());
+                }
+
+                SnapPocketClose("stage3_bot_run_1.png");
+                int epsBefore = arena.episodesCompleted;
+                bool snappedMid = false;
+                bool reachedGoal = false;
+                int stepsTaken = 0;
+                for (int step = 0; step < 480; step++) // max 8.0s at 60Hz
+                {
+                    sparring.StepBot(1f / 60f, arena);
+                    arena.SimulateStep(1f / 60f);
+                    stepsTaken = step + 1;
+                    Vector3 loc = botB.transform.position - origin;
+                    if (!snappedMid && loc.x < 1.2f && loc.z < -15.5f)
+                    {
+                        SnapPocketClose("stage3_bot_run_2.png");
+                        snappedMid = true;
+                    }
+                    if (arena.episodesCompleted > epsBefore)
+                    {
+                        reachedGoal = true;
+                        break;
+                    }
+                    if (Vector2.Distance(new Vector2(loc.x, loc.z), new Vector2(arena.settings.teamAPedestalLocal.x, arena.settings.teamAPedestalLocal.z)) < 2.2f)
+                    {
+                        SnapPocketClose("stage3_bot_run_3.png");
+                    }
+                }
+                if (!snappedMid) SnapPocketClose("stage3_bot_run_2.png");
+                if (!System.IO.File.Exists(System.IO.Path.Combine(outDir, "stage3_bot_run_3.png")))
+                    SnapPocketClose("stage3_bot_run_3.png");
+
+                Vector3 finalLoc = botB.transform.position - origin;
+                Debug.Log($"[InkBlitzMechanicsSelfTest] Stage 3 Yellow Bot Pocket Run: reachedGoal={reachedGoal}, steps={stepsTaken} ({stepsTaken / 60f:F2}s), finalLoc=({finalLoc.x:F2}, {finalLoc.z:F2}), carrying={botB.isCarryingObjective}");
+                Assert(reachedGoal, $"Expected Yellow HeuristicSparringBot to carry BlitzCore smoothly around Stage 3 pocket island to Team A pedestal without stalling! finalLoc={finalLoc}");
+                Debug.Log("[InkBlitzMechanicsSelfTest] Saved Stage 3 visual preview & 3-frame bot motion check snapshots.");
+            }
+            finally
+            {
+                RenderTexture.active = null;
+                if (camGo != null)
+                {
+                    var c = camGo.GetComponent<Camera>();
+                    if (c != null) c.targetTexture = null;
+                }
+                if (rt != null) UnityEngine.Object.DestroyImmediate(rt);
+                if (tex != null) UnityEngine.Object.DestroyImmediate(tex);
+                if (camGo != null) UnityEngine.Object.DestroyImmediate(camGo);
+                if (lightGo != null) UnityEngine.Object.DestroyImmediate(lightGo);
+                if (root != null) UnityEngine.Object.DestroyImmediate(root);
+            }
         }
 
         private static void TeleportAgent(InkBlitzPlayerAgent ag, Vector3 pos)
