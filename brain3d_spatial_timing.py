@@ -68,11 +68,14 @@ class MultiLayerCognitiveFieldMap3D:
 
     MAX_SURFACE_LAYERS = 3
     LAYER_MERGE_TOL_M = 1.15
+    GOAL_HEIGHT_TOL_M = 1.55
     UNDERPASS_MIN_HEADROOM_M = 1.65
     WALL_BAND_BELOW_M = 0.25
-    WALL_BAND_ABOVE_M = 1.55
+    WALL_BAND_ABOVE_M = 1.85
     MAX_STEP_UP_M = 0.62
     MAX_DROP_DOWN_M = 3.80
+    EYE_HEIGHT_STAND_M = 1.18
+    EYE_HEIGHT_SUBMERGED_M = 0.42
 
     def __init__(
         self,
@@ -502,7 +505,16 @@ class MultiLayerCognitiveFieldMap3D:
             self.surface_layers[ego_l, ego_iz, ego_ix] = float(np.clip(0.35 * self.surface_layers[ego_l, ego_iz, ego_ix] - 0.65 * 0.90, -1.0, 1.0))
             self.surface_age_layers[ego_l, ego_iz, ego_ix] = 0.0
 
-        # 3. Project 16x16 foveal rays into 3D world coordinates (eye height = believed_pos.y + 1.18m approx, or believed_pos directly)
+        # 3. Project 16x16 foveal rays from TRUE camera eye origin (`believed_pos.y + eye_off`):
+        #    Unity sends `self_pos = feet` while casting fovea rays from `eyePivot` (+1.18m standing, +0.42m submerged).
+        #    Using exact eye origin guarantees 0.00m floor elevation error (zero phantom Layer-1 split on flat stages!).
+        eye_off_y = self.EYE_HEIGHT_SUBMERGED_M if surf_posture >= 0.84 else self.EYE_HEIGHT_STAND_M
+        eye_pos = np.array(
+            [float(believed_pos[0]), float(believed_pos[1]) + eye_off_y, float(believed_pos[2])],
+            dtype=np.float32,
+        )
+        eye_rel_y = ego_rel_y + eye_off_y
+
         if abs(self._cached_tan_deg - float(fovea_half_angle_deg)) > 1e-3 or self._uu is None:
             th = math.tan(math.radians(float(fovea_half_angle_deg)))
             u = np.linspace(-th, th, FOVEA_W, dtype=np.float32)
@@ -529,12 +541,14 @@ class MultiLayerCognitiveFieldMap3D:
         if epistemic_uncert_16 is not None:
             conf_w = np.clip(1.0 - np.asarray(epistemic_uncert_16, dtype=np.float32).reshape(FOVEA_H, FOVEA_W), 0.15, 1.0)
 
-        hit_pts = believed_pos[None, None, :] + dist_m[:, :, None] * dirs
+        hit_pts = eye_pos[None, None, :] + dist_m[:, :, None] * dirs
         valid_hit = (norm_d > 0.03) & (dist_m > 0.25) & (conf_w > 0.30)
 
-        # Height-matched intermediate horizontal ray clearing (never erases walls on a different bridge layer!)
-        mid_pts = believed_pos[None, None, :] + (0.55 * dist_m)[:, :, None] * dirs
-        mid_mask = (dist_m > 1.6) & (np.abs(dirs[:, :, 1]) < 0.45) & (conf_w > 0.35)
+        # Height-matched intermediate horizontal ray clearing:
+        # NEVER allocates phantom floating sky layers in empty air! Only clears walls on existing layers whose
+        # vertical band contains `ry_i`, or opens UNKNOWN Layer-0 hallway cells at ego's own walking level!
+        mid_pts = eye_pos[None, None, :] + (0.55 * dist_m)[:, :, None] * dirs
+        mid_mask = (dist_m > 1.6) & (np.abs(dirs[:, :, 1]) < 0.32) & (conf_w > 0.35)
         if np.any(mid_mask):
             m_xs = mid_pts[:, :, 0][mid_mask]
             m_ys = mid_pts[:, :, 1][mid_mask] - float(self.wmin[1])
@@ -542,13 +556,22 @@ class MultiLayerCognitiveFieldMap3D:
             m_ixs = np.clip(np.floor((m_xs - self.wmin[0]) / self.cell_w).astype(np.int32), 0, self.grid_n - 1)
             m_izs = np.clip(np.floor((m_zs - self.wmin[2]) / self.cell_d).astype(np.int32), 0, self.grid_n - 1)
             for iz_i, ix_i, ry_i in zip(m_izs.tolist(), m_ixs.tolist(), m_ys.tolist()):
-                ml, is_new = self._alloc_or_match_surface_layer(iz_i, ix_i, float(np.clip(ry_i, -4.0, 8.0)))
-                if is_new:
-                    self.elev_layers[ml, iz_i, ix_i] = float(np.clip(ry_i, -4.0, 8.0))
-                self.wall_layers[ml, iz_i, ix_i] = max(0.0, float(self.wall_layers[ml, iz_i, ix_i]) - 0.18)
-                if float(self.wall_layers[ml, iz_i, ix_i]) < 0.45:
-                    self.occ_layers[ml, iz_i, ix_i] = self.FREE
-                self.visit_layers[ml, iz_i, ix_i] = max(float(self.visit_layers[ml, iz_i, ix_i]), 0.55)
+                ry_c = float(np.clip(ry_i, -4.0, 8.0))
+                matched_mid = False
+                for l_idx in range(self.num_layers):
+                    if int(self.occ_layers[l_idx, iz_i, ix_i]) == self.UNKNOWN:
+                        continue
+                    el = float(self.elev_layers[l_idx, iz_i, ix_i])
+                    if (el - self.WALL_BAND_BELOW_M) <= ry_c <= (el + self.WALL_BAND_ABOVE_M):
+                        self.wall_layers[l_idx, iz_i, ix_i] = max(0.0, float(self.wall_layers[l_idx, iz_i, ix_i]) - 0.18)
+                        if float(self.wall_layers[l_idx, iz_i, ix_i]) < 0.45:
+                            self.occ_layers[l_idx, iz_i, ix_i] = self.FREE
+                        self.visit_layers[l_idx, iz_i, ix_i] = max(float(self.visit_layers[l_idx, iz_i, ix_i]), 0.55)
+                        matched_mid = True
+                if (not matched_mid) and int(self.occ_layers[0, iz_i, ix_i]) == self.UNKNOWN and abs(ry_c - eye_rel_y) <= 0.65:
+                    self.occ_layers[0, iz_i, ix_i] = self.FREE
+                    self.elev_layers[0, iz_i, ix_i] = ego_rel_y
+                    self.visit_layers[0, iz_i, ix_i] = max(float(self.visit_layers[0, iz_i, ix_i]), 0.55)
 
         # Floor / elevated bridge deck hits (`ny > 0.58`) -> clustered dynamically into `L=3` independent surface layers!
         floor_mask = valid_hit & (ny > 0.58)
@@ -610,9 +633,9 @@ class MultiLayerCognitiveFieldMap3D:
                             self.occ_layers[l_idx, iz_i, ix_i] = self.WALL
                         self.visit_layers[l_idx, iz_i, ix_i] = max(float(self.visit_layers[l_idx, iz_i, ix_i]), 0.70 * ww_i)
                         matched_any = True
-                if (not matched_any) and (rel_wy < ego_rel_y + 1.65):
-                    # Unexplored column: allocate wall on the layer matching its estimated base height
-                    est_base = max(0.0, rel_wy - 0.60)
+                if (not matched_any) and (rel_wy < ego_rel_y + 1.95):
+                    # Unexplored column: anchor base to ego's walking layer when wall hit is within ego's body band
+                    est_base = ego_rel_y if (ego_rel_y - self.WALL_BAND_BELOW_M) <= rel_wy <= (ego_rel_y + self.WALL_BAND_ABOVE_M) else max(0.0, rel_wy - 0.80)
                     wl_i, is_new = self._alloc_or_match_surface_layer(iz_i, ix_i, est_base)
                     if is_new:
                         self.elev_layers[wl_i, iz_i, ix_i] = est_base
@@ -644,6 +667,7 @@ class MultiLayerCognitiveFieldMap3D:
         ego_iz, ego_ix = self.world_to_cell(float(ego_xz[0]), float(ego_xz[1]))
         ego_rel_y = self._to_rel_y(ego_y)
         ego_l = self.resolve_layer_for_height(ego_iz, ego_ix, ego_rel_y)
+        eff_layers = self.num_layers if self.has_multilayer_structure else 1
 
         if _NATIVE_LIB is not None and hasattr(_NATIVE_LIB, "ub3d_select_frontier_cell_mls") and self.occ_layers.flags["C_CONTIGUOUS"]:
             ccl, ccz, ccx = self._committed_frontier_cell if self._committed_frontier_cell is not None else (-1, -1, -1)
@@ -659,7 +683,7 @@ class MultiLayerCognitiveFieldMap3D:
                 _f32_ptr(self._strategic_lane_mult_grid),
                 _f32_ptr(self.dwell_layers),
                 _f32_ptr(self.scar_layers),
-                int(self.num_layers),
+                int(eff_layers),
                 int(self.grid_n),
                 int(ego_l), int(ego_iz), int(ego_ix),
                 float(ego_rel_y),
@@ -688,7 +712,7 @@ class MultiLayerCognitiveFieldMap3D:
         comm_score = -1e9
         any_valid = False
 
-        for l_idx in range(self.num_layers):
+        for l_idx in range(eff_layers):
             fm = free_mask3[l_idx]
             if not np.any(fm):
                 continue
@@ -699,12 +723,12 @@ class MultiLayerCognitiveFieldMap3D:
             vert_pen = 0.22 * np.abs(self.elev_layers[l_idx] - ego_rel_y)
             sc = (
                 (
-                    float(unknown_weight) * (0.30 * unk_adj + 0.55 * stale_gain)
+                    float(unknown_weight) * (0.35 * unk_adj + 0.55 * stale_gain)
                     + float(turf_weight) * unpainted_gain
                 ) * self._strategic_lane_mult_grid
                 - 1.35 * self.dwell_layers[l_idx]
                 - 1.25 * self.scar_layers[l_idx]
-                - 0.20 * dist_cells
+                - 0.16 * dist_cells
                 - vert_pen
             )
             if self._committed_frontier_cell is not None and self._committed_frontier_cell[0] == l_idx:
@@ -796,21 +820,24 @@ class MultiLayerCognitiveFieldMap3D:
         start_xz = np.asarray(start_xyz[[0, 2]], dtype=np.float32)
         goal_xz = np.asarray(goal_xyz[[0, 2]], dtype=np.float32)
         start_rel_y = self._to_rel_y(float(start_xyz[1]))
-        goal_rel_y = self._to_rel_y(float(goal_xyz[1])) if enforce_goal_y else start_rel_y
+        has_multi = self.has_multilayer_structure
+        eff_layers = self.num_layers if has_multi else 1
+        eff_enforce_y = bool(enforce_goal_y and has_multi)
+        goal_rel_y = self._to_rel_y(float(goal_xyz[1])) if eff_enforce_y else start_rel_y
 
         direct = goal_xz - start_xz
         direct_d = float(np.linalg.norm(direct))
-        dy_goal = abs(goal_rel_y - start_rel_y) if enforce_goal_y else 0.0
+        dy_goal = abs(goal_rel_y - start_rel_y) if eff_enforce_y else 0.0
         max_diag = float(math.hypot(float(self.span[0]), float(self.span[2])))
-        if direct_d < 0.45 and dy_goal <= self.LAYER_MERGE_TOL_M:
+        if direct_d < 0.45 and dy_goal <= self.GOAL_HEIGHT_TOL_M:
             u = (direct / max(1e-4, direct_d)).astype(np.float32) if direct_d > 1e-4 else np.array([0.0, 1.0], dtype=np.float32)
             self.last_nav_wp_y = float(goal_xyz[1])
             return u, float(np.clip(direct_d / max_diag, 0.0, 1.0)), True, float(goal_xyz[1])
 
         sz, sx = self.world_to_cell(float(start_xz[0]), float(start_xz[1]))
         gz, gx = self.world_to_cell(float(goal_xz[0]), float(goal_xz[1]))
-        sl = self.resolve_layer_for_height(sz, sx, start_rel_y)
-        if (sz, sx) == (gz, gx) and dy_goal <= self.LAYER_MERGE_TOL_M:
+        sl = self.resolve_layer_for_height(sz, sx, start_rel_y) if has_multi else 0
+        if (sz, sx) == (gz, gx) and dy_goal <= self.GOAL_HEIGHT_TOL_M:
             u = (direct / max(1e-4, direct_d)).astype(np.float32) if direct_d > 1e-4 else np.array([0.0, 1.0], dtype=np.float32)
             self.last_nav_wp_y = float(goal_xyz[1])
             return u, float(np.clip(direct_d / max_diag, 0.0, 1.0)), True, float(goal_xyz[1])
@@ -823,8 +850,8 @@ class MultiLayerCognitiveFieldMap3D:
             thr_rel_y = self._to_rel_y(float(threat_xyz[1]))
             has_thr_y = 1
 
-        gy_bin = int(round(goal_rel_y * 2.0)) if enforce_goal_y else -999
-        ckey = (sl, sz, sx, gz, gx, gy_bin, tz, tx)
+        gy_bin = int(round(goal_rel_y * 2.0)) if eff_enforce_y else -999
+        ckey = (eff_layers, sl, sz, sx, gz, gx, gy_bin, tz, tx)
         cached = self._route_cache.get(ckey)
         if cached is not None and (self._map_step_counter - cached[0]) <= 3:
             wp_cached, norm_cached, wp_y_cached = cached[1], cached[2], cached[3]
@@ -850,10 +877,10 @@ class MultiLayerCognitiveFieldMap3D:
                 _f32_ptr(self.elev_layers),
                 _f32_ptr(self.surface_layers),
                 _f32_ptr(self.scar_layers),
-                int(self.num_layers),
+                int(eff_layers),
                 int(self.grid_n),
                 int(sl), int(sz), int(sx), float(start_rel_y),
-                int(gz), int(gx), float(goal_rel_y), int(1 if enforce_goal_y else 0),
+                int(gz), int(gx), float(goal_rel_y), int(1 if eff_enforce_y else 0),
                 int(tz), int(tx), float(thr_rel_y), int(has_thr_y),
                 float(self.cell_w), float(self.cell_d),
                 float(self.wmin[0]), float(self.wmin[1]), float(self.wmin[2]),
@@ -877,12 +904,12 @@ class MultiLayerCognitiveFieldMap3D:
         # Pure-Python Reference 3D Directed Multi-Level A* (100% parity with C++ `ub3d_astar_tactical_step_mls`)
         n = self.grid_n
         nn = n * n
-        L = self.num_layers
+        L = eff_layers
         total_nodes = L * nn
-        occ_l = self.occ_layers.ravel().tolist()
-        elev_l = self.elev_layers.ravel().tolist()
-        surf_l = self.surface_layers.ravel().tolist()
-        scar_l = self.scar_layers.ravel().tolist()
+        occ_l = self.occ_layers[:L].ravel().tolist()
+        elev_l = self.elev_layers[:L].ravel().tolist()
+        surf_l = self.surface_layers[:L].ravel().tolist()
+        scar_l = self.scar_layers[:L].ravel().tolist()
 
         inf_c = 1e9
         dist_l = [inf_c] * total_nodes
@@ -899,7 +926,7 @@ class MultiLayerCognitiveFieldMap3D:
         wall_code = int(self.WALL)
         unk_code = int(self.UNKNOWN)
         free_code = int(self.FREE)
-        merge_tol = float(self.LAYER_MERGE_TOL_M)
+        goal_h_tol = float(self.GOAL_HEIGHT_TOL_M)
         min_head = float(self.UNDERPASS_MIN_HEADROOM_M)
 
         lof_ux, lof_uz, lof_active = 0.0, 0.0, False
@@ -925,7 +952,7 @@ class MultiLayerCognitiveFieldMap3D:
             elev_c = elev_l[c_node] if occ_c != unk_code else start_rel_y
 
             if cz == gz and cx == gx:
-                if (not enforce_goal_y) or (occ_c == unk_code) or (abs(elev_c - goal_rel_y) <= merge_tol):
+                if (not eff_enforce_y) or (occ_c == unk_code) or (abs(elev_c - goal_rel_y) <= goal_h_tol):
                     reached_node = c_node
                     break
 
@@ -942,12 +969,12 @@ class MultiLayerCognitiveFieldMap3D:
                         continue
                     is_goal_cell = (nz == gz and nx_i == gx)
                     elev_n = elev_l[n_node] if occ_n != unk_code else elev_c
-                    goal_h_ok = (not enforce_goal_y) or (occ_n == unk_code) or (abs(elev_n - goal_rel_y) <= merge_tol)
+                    goal_h_ok = (not eff_enforce_y) or (occ_n == unk_code) or (abs(elev_n - goal_rel_y) <= goal_h_tol)
                     if occ_n == wall_code and not (is_goal_cell and goal_h_ok):
                         continue
 
-                    # Headroom clearance check when another FREE surface sits overhead
-                    if occ_n == free_code:
+                    # Headroom clearance check when another FREE surface sits overhead (skipped when L == 1!)
+                    if L > 1 and occ_n == free_code:
                         blocked_head = False
                         for kl in range(L):
                             if kl == nl:
@@ -977,8 +1004,8 @@ class MultiLayerCognitiveFieldMap3D:
                     dh_pos = dh if dh > 0.0 else 0.0
                     step_cost = base_step * (1.0 - 0.25 * s_pos + 1.15 * s_neg + 0.65 * dh_pos + 1.35 * scar_l[n_node]) + drop_pen
                     if occ_n == unk_code:
-                        # v2.3.4: Strongly prefer visually verified FREE floor over blind detouring through UNKNOWN space
-                        step_cost += 0.85 * base_step
+                        # Balanced UNKNOWN preference: favors verified FREE paths without deterring enemy-half goal pushes!
+                        step_cost += 0.35 * base_step
                     if tz >= 0:
                         rdz = float(nz - tz)
                         rdx = float(nx_i - tx)
@@ -1207,7 +1234,9 @@ class MultiLayerCognitiveFieldMap3D:
         """
         cz, cx = self.world_to_cell(float(ego_xz[0]), float(ego_xz[1]))
         ego_rel_y = self._to_rel_y(ego_y)
-        cl = self.resolve_layer_for_height(cz, cx, ego_rel_y)
+        has_multi = self.has_multilayer_structure
+        eff_layers = self.num_layers if has_multi else 1
+        cl = self.resolve_layer_for_height(cz, cx, ego_rel_y) if has_multi else 0
 
         if _NATIVE_LIB is not None and hasattr(_NATIVE_LIB, "ub3d_directional_clearance_and_surface_mls") and self.occ_layers.flags["C_CONTIGUOUS"]:
             clr = np.ones(4, dtype=np.float32)
@@ -1216,7 +1245,7 @@ class MultiLayerCognitiveFieldMap3D:
                 _u8_ptr(self.occ_layers),
                 _f32_ptr(self.elev_layers),
                 _f32_ptr(self.surface_layers),
-                int(self.num_layers),
+                int(eff_layers),
                 int(self.grid_n),
                 int(cl), int(cz), int(cx), float(ego_rel_y),
                 _f32_ptr(clr), _f32_ptr(surf_adv),
@@ -1286,9 +1315,10 @@ class MultiLayerCognitiveFieldMap3D:
         """
         s_vec = np.asarray(start_xyz, dtype=np.float32)
         t_vec = np.asarray(target_xyz, dtype=np.float32)
-        # Eye/muzzle offset (+0.85m above foot height) so ground-to-ground rays clear the floor cleanly
-        s_eye = np.array([float(s_vec[0]), float(s_vec[1]) + 0.85, float(s_vec[2])], dtype=np.float32)
-        t_mid = np.array([float(t_vec[0]), float(t_vec[1]) + 0.65, float(t_vec[2])], dtype=np.float32)
+        # Eye/muzzle offset (+1.10m above foot height) matching Unity muzzle/eye height; avoid double-offsetting elevated objectives
+        s_eye = np.array([float(s_vec[0]), float(s_vec[1]) + 1.10, float(s_vec[2])], dtype=np.float32)
+        t_y = float(t_vec[1]) + (0.65 if abs(float(t_vec[1]) - float(s_vec[1])) < 0.35 else 0.25)
+        t_mid = np.array([float(t_vec[0]), t_y, float(t_vec[2])], dtype=np.float32)
         delta = t_mid - s_eye
         dist = float(np.linalg.norm(delta))
         check_d = dist - max(0.35, float(target_clearance_m))
@@ -1300,6 +1330,7 @@ class MultiLayerCognitiveFieldMap3D:
         s_eye_rel_y = float(s_eye[1]) - float(self.wmin[1])
         t_mid_rel_y = float(t_mid[1]) - float(self.wmin[1])
         prev_rel_y = s_eye_rel_y
+        eff_layers = self.num_layers if self.has_multilayer_structure else 1
         for k in range(1, n_steps + 1):
             s = min(check_d, float(k) * step_m)
             px = float(s_eye[0]) + float(u[0]) * s
@@ -1309,13 +1340,13 @@ class MultiLayerCognitiveFieldMap3D:
                 iz, ix = self.world_to_cell(px, pz)
                 y_lo = min(prev_rel_y, py_rel)
                 y_hi = max(prev_rel_y, py_rel)
-                for l_idx in range(self.num_layers):
+                for l_idx in range(eff_layers):
                     occ = int(self.occ_layers[l_idx, iz, ix])
                     if occ == self.UNKNOWN:
                         continue
                     el = float(self.elev_layers[l_idx, iz, ix])
                     if occ == self.WALL:
-                        if (el - self.WALL_BAND_BELOW_M) <= py_rel <= (el + 1.85):
+                        if (el - self.WALL_BAND_BELOW_M) <= py_rel <= (el + 2.35):
                             return False
                     elif occ == self.FREE:
                         # Horizontal bridge-deck slab intersection (slab thickness [el - 0.32, el + 0.06])
@@ -2517,6 +2548,28 @@ def propose_universal_3d_candidates(
     d_thr_m = float(mem_compass[MC_THR_DIST]) * max_diag if thr_valid else 999.0
     d_obj_m = float(np.linalg.norm(obj_xyz - believed_pos)) if obj_xyz is not None else 999.0
 
+    # Near-wall muzzle obstruction guard: prevent spraying ink uselessly into a solid wall < 1.85m ahead!
+    ego_rel_y_cand = field_map._to_rel_y(ego_y)
+    def _muzzle_blocked_by_near_wall(aim_yaw_rad: float, check_max_m: float = 1.85) -> bool:
+        sx_a = math.sin(float(aim_yaw_rad))
+        sz_a = math.cos(float(aim_yaw_rad))
+        for dist_chk in (0.75, 1.30, check_max_m):
+            px_c = float(ego_xz[0]) + sx_a * dist_chk
+            pz_c = float(ego_xz[1]) + sz_a * dist_chk
+            if not (float(wmin[0]) + 0.3 <= px_c <= float(wmax[0]) - 0.3 and float(wmin[2]) + 0.3 <= pz_c <= float(wmax[2]) - 0.3):
+                return True
+            iz_c, ix_c = field_map.world_to_cell(px_c, pz_c)
+            l_c = field_map.resolve_layer_for_height(iz_c, ix_c, ego_rel_y_cand)
+            if int(field_map.occ_layers[l_c, iz_c, ix_c]) == MultiLayerCognitiveFieldMap3D.WALL:
+                return True
+        return False
+
+    lead_los_clear = (
+        field_map.has_clear_line_of_fire_3d(believed_pos, lead_aim_xyz, target_clearance_m=0.80)
+        if has_lead
+        else False
+    )
+
     # M0: Direct Objective / Pedestal 3D Route Advance — keeps safe ~4.25m standoff ONLY when 3D line-of-fire is clear!
     # (If a wall OR bridge deck slab occludes `obj_xyz` in MLS `field_map`, follow 3D A* `obj_dir` + `m0_wp_y`!)
     d_goal_m = float(mem_compass[MC_OBJ_DIST]) * max_diag if float(mem_compass[MC_OBJ_VALID]) > 0.5 else profile.step_move_m
@@ -2538,7 +2591,7 @@ def propose_universal_3d_candidates(
         m0_yaw, m0_pitch = _aim_yp_toward(obj_xyz, u_sh)
         poses[CAND_IDX_OBJECTIVE_ADVANCE, 0:3] = _to_norm_pos3(m0_xz, y_val=m0_wp_y)
         poses[CAND_IDX_OBJECTIVE_ADVANCE, 3:6] = [m0_yaw, m0_pitch, 0.90]
-        if has_ammo and d_sh <= profile.ranged_engage_max_m:
+        if has_ammo and d_sh <= profile.ranged_engage_max_m and (not _muzzle_blocked_by_near_wall(m0_yaw)):
             verbs[CAND_IDX_OBJECTIVE_ADVANCE] = VERB_RELEASE_PLACE
         elif on_friendly_surf and standoff_delta0 > 1.80 and not thr_valid:
             verbs[CAND_IDX_OBJECTIVE_ADVANCE] = VERB_EVADE_HAZARD
@@ -2547,12 +2600,12 @@ def propose_universal_3d_candidates(
     else:
         m0_step = float(np.clip(max(d_goal_m, 1.35 if (shielded_obj and not obj_los_clear) else 0.0), 0.25, profile.step_move_m))
         m0_xz = ego_xz + obj_dir * m0_step
-        m0_yaw, m0_pitch = _aim_yp_toward(lead_aim_xyz if has_lead else (obj_xyz if obj_los_clear else None), obj_dir)
+        m0_yaw, m0_pitch = _aim_yp_toward(lead_aim_xyz if (has_lead and lead_los_clear) else (obj_xyz if obj_los_clear else None), obj_dir)
         poses[CAND_IDX_OBJECTIVE_ADVANCE, 0:3] = _to_norm_pos3(m0_xz, y_val=m0_wp_y)
         poses[CAND_IDX_OBJECTIVE_ADVANCE, 3:6] = [m0_yaw, m0_pitch, 0.94]
         if on_friendly_surf and m0_step > 1.20 and not thr_valid:
             verbs[CAND_IDX_OBJECTIVE_ADVANCE] = VERB_EVADE_HAZARD
-        elif shielded_obj and (not obj_los_clear) and has_ammo and (not on_friendly_surf):
+        elif shielded_obj and (not obj_los_clear) and has_ammo and (not on_friendly_surf) and (not _muzzle_blocked_by_near_wall(m0_yaw)):
             poses[CAND_IDX_OBJECTIVE_ADVANCE, 4] = -0.22
             verbs[CAND_IDX_OBJECTIVE_ADVANCE] = VERB_RELEASE_PLACE
         elif float(mem_compass[MC_OBJ_VALID]) > 0.5 and d_goal_m <= 1.15 and not on_friendly_surf and not shielded_obj:
@@ -2560,24 +2613,35 @@ def propose_universal_3d_candidates(
         else:
             verbs[CAND_IDX_OBJECTIVE_ADVANCE] = VERB_APPROACH_HOVER
 
-    # M1: Turf / Epistemic Frontier Expansion + Forward Paint (3D elevation-aware)
+    # M1: Turf / Epistemic Frontier Expansion + Forward Paint (3D elevation-aware, never sprays into walls!)
     d_front_m = float(mem_compass[MC_FRONT_DIST]) * max_diag if float(mem_compass[MC_FRONT_VALID]) > 0.5 else profile.step_move_m
     m1_step = float(np.clip(d_front_m, 0.45, profile.step_move_m))
     m1_xz = ego_xz + front_dir * m1_step
     m1_yaw, m1_pitch = _aim_yp_toward(None, front_dir)
+    m1_wall_blk = _muzzle_blocked_by_near_wall(m1_yaw)
     poses[CAND_IDX_FRONTIER_TURF, 0:3] = _to_norm_pos3(m1_xz, y_val=m1_wp_y)
-    poses[CAND_IDX_FRONTIER_TURF, 3:6] = [m1_yaw, -0.22 if has_ammo else m1_pitch, 0.85]
-    verbs[CAND_IDX_FRONTIER_TURF] = VERB_RELEASE_PLACE if (has_ammo and float(np.min(mem_compass[MC_SURF_N : MC_SURF_W + 1])) < 0.65) else VERB_APPROACH_HOVER
+    poses[CAND_IDX_FRONTIER_TURF, 3:6] = [m1_yaw, -0.22 if (has_ammo and not m1_wall_blk) else m1_pitch, 0.85]
+    verbs[CAND_IDX_FRONTIER_TURF] = (
+        VERB_RELEASE_PLACE
+        if (has_ammo and (not m1_wall_blk) and float(np.min(mem_compass[MC_SURF_N : MC_SURF_W + 1])) < 0.65)
+        else (VERB_EVADE_HAZARD if on_friendly_surf else VERB_APPROACH_HOVER)
+    )
 
-    # M2: Strafe-Right + Independent Ballistic Lead-Aim Shot!
+    # M2: Strafe-Right + Independent Ballistic Lead-Aim Shot (strictly requires clear 3D LOF / non-wall muzzle!)
     perp_r = np.array([thr_dir[1], -thr_dir[0]], dtype=np.float32)
     if float(np.linalg.norm(perp_r)) < 1e-4:
         perp_r = np.array([1.0, 0.0], dtype=np.float32)
     m2_xz = ego_xz + perp_r * (0.85 * profile.step_move_m)
-    m2_yaw, m2_pitch = _aim_yp_toward(lead_aim_xyz if has_lead else obj_xyz, thr_dir)
+    m2_aim_tgt = lead_aim_xyz if (has_lead and lead_los_clear) else (obj_xyz if obj_los_clear else None)
+    m2_yaw, m2_pitch = _aim_yp_toward(m2_aim_tgt, thr_dir if thr_valid else perp_r)
+    m2_can_fire = has_ammo and (
+        (has_lead and lead_los_clear)
+        or (obj_xyz is not None and obj_los_clear)
+        or (thr_valid and not _muzzle_blocked_by_near_wall(m2_yaw))
+    ) and (not _muzzle_blocked_by_near_wall(m2_yaw, check_max_m=min(1.55, max(0.75, d_thr_m - 0.3))))
     poses[CAND_IDX_STRAFE_RIGHT_ENGAGE, 0:3] = _to_norm_pos3(m2_xz)
     poses[CAND_IDX_STRAFE_RIGHT_ENGAGE, 3:6] = [m2_yaw, m2_pitch, 0.88]
-    verbs[CAND_IDX_STRAFE_RIGHT_ENGAGE] = VERB_RELEASE_PLACE if (has_ammo and (has_lead or thr_valid or obj_xyz is not None)) else VERB_APPROACH_HOVER
+    verbs[CAND_IDX_STRAFE_RIGHT_ENGAGE] = VERB_RELEASE_PLACE if m2_can_fire else VERB_APPROACH_HOVER
 
     # M3: Wing / Off-Axis Flank Detour + Fast Stealth Swim or Ballistic Lead-Aim (3D elevation-aware)!
     flank_goal_xyz = (
@@ -2613,21 +2677,26 @@ def propose_universal_3d_candidates(
         + ws3 * float(mem_compass[MC_SURF_S])
         + ww3 * float(mem_compass[MC_SURF_W])
     ) / ws3_sum
-    if has_ammo and has_lead and (goal_mode == GOAL_MODE_ENGAGE_INTERCEPT or d_thr_m <= 7.2):
+    if has_ammo and has_lead and lead_los_clear and (goal_mode == GOAL_MODE_ENGAGE_INTERCEPT or d_thr_m <= 7.2):
         m3_yaw, m3_pitch = _aim_yp_toward(lead_aim_xyz, thr_dir)
         m3_spd = 0.86
         m3_verb = VERB_RELEASE_PLACE
     elif on_friendly_surf:
-        m3_yaw, m3_pitch = _aim_yp_toward(lead_aim_xyz if has_lead else None, thr_dir if thr_valid else flank_dir)
+        m3_yaw, m3_pitch = _aim_yp_toward(lead_aim_xyz if (has_lead and lead_los_clear) else None, thr_dir if thr_valid else flank_dir)
         m3_spd = 0.96
         m3_verb = VERB_EVADE_HAZARD
     elif has_ammo and (not carrying) and d_thr_m > 8.2 and flank_surf_adv < 0.52:
-        m3_yaw, _ = _aim_yp_toward(None, flank_dir)
-        m3_pitch = -0.22
-        m3_spd = 0.86
-        m3_verb = VERB_RELEASE_PLACE
+        m3_yaw, m3_p0 = _aim_yp_toward(None, flank_dir)
+        if _muzzle_blocked_by_near_wall(m3_yaw):
+            m3_pitch = m3_p0
+            m3_spd = 0.88
+            m3_verb = VERB_APPROACH_HOVER
+        else:
+            m3_pitch = -0.22
+            m3_spd = 0.86
+            m3_verb = VERB_RELEASE_PLACE
     else:
-        m3_yaw, m3_pitch = _aim_yp_toward(lead_aim_xyz if has_lead else None, thr_dir if thr_valid else flank_dir)
+        m3_yaw, m3_pitch = _aim_yp_toward(lead_aim_xyz if (has_lead and lead_los_clear) else None, thr_dir if thr_valid else flank_dir)
         m3_spd = 0.85
         m3_verb = VERB_APPROACH_HOVER
     poses[CAND_IDX_FLANK_DETOUR, 0:3] = _to_norm_pos3(m3_xz, y_val=m3_wp_y)
@@ -2685,17 +2754,20 @@ def propose_universal_3d_candidates(
                 verbs[CAND_IDX_SHIELD_OR_BURST] = VERB_GRASP_PICK
             elif on_friendly_surf:
                 verbs[CAND_IDX_SHIELD_OR_BURST] = VERB_EVADE_HAZARD
-            elif has_ammo and not obj_los_clear:
+            elif has_ammo and not obj_los_clear and (not _muzzle_blocked_by_near_wall(m5_yaw)):
                 poses[CAND_IDX_SHIELD_OR_BURST, 4] = -0.22
                 verbs[CAND_IDX_SHIELD_OR_BURST] = VERB_RELEASE_PLACE
             else:
                 verbs[CAND_IDX_SHIELD_OR_BURST] = VERB_APPROACH_HOVER
-    elif has_ammo and (has_lead or thr_valid):
+    elif has_ammo and ((has_lead and lead_los_clear) or thr_valid):
         m5_xz = ego_xz - 0.35 * thr_dir * profile.step_move_m
-        m5_yaw, m5_pitch = _aim_yp_toward(lead_aim_xyz if has_lead else None, thr_dir)
+        m5_yaw, m5_pitch = _aim_yp_toward(lead_aim_xyz if (has_lead and lead_los_clear) else None, thr_dir)
         poses[CAND_IDX_SHIELD_OR_BURST, 0:3] = _to_norm_pos3(m5_xz)
         poses[CAND_IDX_SHIELD_OR_BURST, 3:6] = [m5_yaw, m5_pitch, 0.85]
-        verbs[CAND_IDX_SHIELD_OR_BURST] = VERB_IMPULSE_PUSH if tank >= 0.32 else VERB_RELEASE_PLACE
+        if _muzzle_blocked_by_near_wall(m5_yaw, check_max_m=min(1.55, max(0.75, d_thr_m - 0.3))):
+            verbs[CAND_IDX_SHIELD_OR_BURST] = VERB_APPROACH_HOVER
+        else:
+            verbs[CAND_IDX_SHIELD_OR_BURST] = VERB_IMPULSE_PUSH if tank >= 0.32 else VERB_RELEASE_PLACE
     elif obj_xyz is not None and (not carrying):
         to_obj = obj_xyz[[0, 2]] - ego_xz
         d_obj = float(np.linalg.norm(to_obj))
@@ -2719,7 +2791,7 @@ def propose_universal_3d_candidates(
                 verbs[CAND_IDX_SHIELD_OR_BURST] = VERB_GRASP_PICK
             elif on_friendly_surf:
                 verbs[CAND_IDX_SHIELD_OR_BURST] = VERB_EVADE_HAZARD
-            elif has_ammo and not obj_los_clear:
+            elif has_ammo and not obj_los_clear and (not _muzzle_blocked_by_near_wall(m5_yaw)):
                 poses[CAND_IDX_SHIELD_OR_BURST, 4] = -0.22
                 verbs[CAND_IDX_SHIELD_OR_BURST] = VERB_RELEASE_PLACE
             else:
@@ -2727,9 +2799,9 @@ def propose_universal_3d_candidates(
     elif has_ammo and carrying:
         m5_xz = ego_xz + obj_dir * (0.75 * profile.step_move_m)
         m5_yaw, m5_pitch = _aim_yp_toward(None, obj_dir)
-        poses[CAND_IDX_SHIELD_OR_BURST, 0:3] = _to_norm_pos3(m5_xz)
+        poses[CAND_IDX_SHIELD_OR_BURST, 0:3] = _to_norm_pos3(m5_xz, y_val=m0_wp_y)
         poses[CAND_IDX_SHIELD_OR_BURST, 3:6] = [m5_yaw, -0.15, 0.90]
-        verbs[CAND_IDX_SHIELD_OR_BURST] = VERB_RELEASE_PLACE
+        verbs[CAND_IDX_SHIELD_OR_BURST] = VERB_APPROACH_HOVER if _muzzle_blocked_by_near_wall(m5_yaw) else VERB_RELEASE_PLACE
     else:
         p_dir = (pickup_xz - ego_xz) if pickup_xz is not None else front_dir
         p_dir = p_dir / max(1e-4, float(np.linalg.norm(p_dir)))

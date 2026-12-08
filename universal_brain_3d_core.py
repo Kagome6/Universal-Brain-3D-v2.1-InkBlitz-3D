@@ -125,10 +125,12 @@ from brain3d_neural_engine import (
 )
 from brain3d_cognitive_procs import (
     ActionStagnationHomeostasis3D,
+    AdaptiveExplorationScheduler3D,
     _FIVE_MODULE_BIPARTITIONS,
     _query_ollama_coach_nonblocking,
     compute_gene_modulated_mip_and_fr,
     compute_oizumi_phi_g_2016,
+    evaluate_gwt_safety_shield_state,
     extract_5module_activity_vec,
     run_conscious_gwt_3d_process,
     run_language_cortex_3d_process,
@@ -1016,10 +1018,11 @@ def run_full_self_verification() -> bool:
     assert fmap_br.has_headroom_at(0, 10, 10) is False, "1.1m low overhang falsely allowed underpass!"
     fmap_br.occ_layers[1, 10, 10] = MultiLayerCognitiveFieldMap3D.UNKNOWN
 
-    # 5. Vertical-band wall assimilation: bridge railing wall hits at y=3.1m MUST wall Layer 1 ONLY (underpass stays FREE!)
+    # 5. Vertical-band wall assimilation: agent standing on bridge (feet y=2.6m -> eye y=3.78m) looking at railing
+    #    MUST wall Layer 1 ONLY (underpass at y=0.0m stays FREE!)
     rail_iz, rail_ix = 23, 28
     rail_xz = fmap_br.cell_to_world_xz(rail_iz, rail_ix)
-    cam_pos_br = np.array([float(rail_xz[0]), 3.10, float(rail_xz[1]) - 2.0], dtype=np.float32)
+    cam_pos_br = np.array([float(rail_xz[0]), 2.60, float(rail_xz[1]) - 2.0], dtype=np.float32)
     fov_rail = np.zeros((FOVEA_H, FOVEA_W, FOVEA_C), dtype=np.float32)
     # Center pixels look straight +Z (`yaw=0, pitch=0`) at distance 2.0m (`norm_d = 1 - 2/18 = 0.8889`), vertical wall (`ny=0.0, sal=0.45`)
     fov_rail[6:10, 6:10, 0] = 1.0 - (2.0 / 18.0)
@@ -1145,7 +1148,71 @@ def run_full_self_verification() -> bool:
     )
     assert abs(float(fmap_br2.surface_layers[1, 23, 24])) < 1e-5, "3-Layer schema carryover leaked old bridge ink!"
 
-    print("[PASS] Stage 3: 3D MLS-Hippocampus (L=3 Overpass/Underpass, Vertical-Band Walls, Directed 3D A*, 3D LOF, C++/Py Parity), Respawn Continuity, Schema Bank & Lead-Aim Verified.")
+    # 11. Unity Flat-Stage Eye-Height Regression Guard (feet=0.0m, eye=+1.18m standing / +0.42m submerged):
+    #     MUST produce ZERO phantom Layer-1 cells, exact 0.00m floor elevation, clean wall detours to elevated
+    #     BlitzCore/Pedestal goals, and ZERO wall-spraying (`VERB_RELEASE_PLACE`) when a wall sits < 1.5m ahead!
+    fm_flat = MultiLayerCognitiveFieldMap3D(
+        world_min=np.array([-12.0, 0.0, -16.0], dtype=np.float32),
+        world_max=np.array([12.0, 6.0, 16.0], dtype=np.float32),
+        grid_n=48,
+    )
+    th_f = math.tan(math.radians(35.0))
+    uf_g, vf_g = np.meshgrid(np.linspace(-th_f, th_f, FOVEA_W, dtype=np.float32), np.linspace(th_f, -th_f, FOVEA_H, dtype=np.float32))
+    cp_f, sp_f = math.cos(-0.20), math.sin(-0.20)
+    fwd_f = np.array([0.0, sp_f, cp_f], dtype=np.float32)
+    right_f = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    up_f = np.cross(fwd_f, right_f).astype(np.float32)
+    dirs_f = fwd_f[None, None, :] + uf_g[:, :, None] * right_f[None, None, :] + vf_g[:, :, None] * up_f[None, None, :]
+    dirs_f /= np.maximum(1e-6, np.linalg.norm(dirs_f, axis=-1, keepdims=True))
+    fov_flat = np.zeros((FOVEA_H, FOVEA_W, FOVEA_C), dtype=np.float32)
+    for rr in range(FOVEA_H):
+        for cc in range(FOVEA_W):
+            dy_f = float(dirs_f[rr, cc, 1])
+            if dy_f < -0.05:
+                df = (0.0 - 1.18) / dy_f
+                if 0.3 < df < 18.0:
+                    fov_flat[rr, cc, 0] = 1.0 - df / 18.0
+                    fov_flat[rr, cc, 2] = 1.0
+                    fov_flat[rr, cc, 3] = 0.78
+    prop_stand = np.zeros(PROPRIO_DIM, dtype=np.float32)
+    prop_stand[PROPRIO_IDX_SURFACE_POSTURE] = 0.72  # Standing human on friendly ink (eye = +1.18m)
+    for sz_w in np.linspace(-8.0, 4.0, 12):
+        fm_flat.integrate_first_person_frame(
+            np.array([0.0, 0.0, float(sz_w)], dtype=np.float32),
+            np.array([0.0, -0.20, 6.0], dtype=np.float32),
+            fov_flat, prop_stand, 35.0, 18.0, 1.0 / 60.0,
+        )
+    assert fm_flat.has_multilayer_structure is False, "Unity flat-floor rays falsely spawned phantom Layer-1 cells!"
+    free_l0 = fm_flat.occ_layers[0] == MultiLayerCognitiveFieldMap3D.FREE
+    assert int(np.sum(free_l0)) > 150 and float(np.max(np.abs(fm_flat.elev_layers[0][free_l0]))) < 0.05, (
+        f"Unity flat-floor elevation drifted off 0.0m: max_abs={float(np.max(np.abs(fm_flat.elev_layers[0][free_l0]))):.3f}"
+    )
+    iz_bw, ix_bw = fm_flat.world_to_cell(0.0, -2.0)
+    fm_flat.occ_layers[0, iz_bw, ix_bw - 5 : ix_bw + 6] = MultiLayerCognitiveFieldMap3D.WALL
+    u_ped_f, _, _, _ = fm_flat.find_tactical_next_step_3d(
+        np.array([0.0, 0.0, -4.0], dtype=np.float32),
+        np.array([0.0, 1.35, 10.0], dtype=np.float32),
+        enforce_goal_y=True,
+    )
+    assert abs(float(u_ped_f[0])) > 0.25, f"A* failed to detour around wall to y=1.35m pedestal: dir={u_ped_f}"
+    # Wall-shooting guard: standing 1.0m south of solid wall facing occluded BlitzCore north of wall -> M2/M1/M0 must NOT shoot wall!
+    iz_near_w, ix_near_w = fm_flat.world_to_cell(0.0, -2.0)
+    ego_near_w = np.array([0.0, 0.0, -3.0], dtype=np.float32)
+    ent_occ = np.zeros((MAX_ENTITIES, ENTITY_DIM), dtype=np.float32)
+    ent_occ[0] = [100.0, 0.0, 0.65, 0.5, 0.0, 0.0, 0.0, 1.2, float(SemanticTag.PRIMARY_OBJECTIVE), 0.95]
+    prop_ammo = np.zeros(PROPRIO_DIM, dtype=np.float32)
+    prop_ammo[PROPRIO_IDX_RESOURCE_CARRIER] = 0.80
+    mc_occ = compute_universal_memory_compass(ego_near_w, ent_occ, 1, prop_ammo, fm_flat, get_task_profile("turf_objective"))
+    _, verbs_occ = propose_universal_3d_candidates(
+        ego_near_w, ent_occ, 1, prop_ammo, mc_occ, fm_flat,
+        np.zeros(3, dtype=np.float32), np.array([0.0, -0.1, 6.0], dtype=np.float32),
+        (-12.0, 0.0, -16.0), (12.0, 6.0, 16.0), get_task_profile("turf_objective"),
+    )
+    assert int(verbs_occ[CAND_IDX_STRAFE_RIGHT_ENGAGE]) != VERB_RELEASE_PLACE, (
+        "M2 shot ink directly into solid wall occluding BlitzCore!"
+    )
+
+    print("[PASS] Stage 3: 3D MLS-Hippocampus (L=3 Overpass/Underpass, Vertical-Band Walls, Directed 3D A*, 3D LOF, C++/Py Parity, Unity Eye-Height Flat-Stage & Wall-Fire Guards), Respawn Continuity, Schema Bank & Lead-Aim Verified.")
 
     # --- STAGE 4, 5 & 6 inside TemporaryDirectory (Zero residual files!) ---
     with tempfile.TemporaryDirectory() as tmp_d:
@@ -1386,10 +1453,41 @@ def run_full_self_verification() -> bool:
             f"vs fall(stn={res_f['stn_brake']:.3f},go={res_f['go_drive']:.3f})"
         )
 
+        # Verify v2.4.1 Adaptive & Periodic Exploration Scheduler (Zero-Impact in Inference & Combat, Active on Collapse/Pulse):
+        exp_sched = AdaptiveExplorationScheduler3D(seed=123, period_episodes=5)
+        exp_sched.set_external_boost(0.65)
+        b_inf, o_inf = exp_sched.step(trainable=False, episode_id=1, exposed_threat=False, stagnation_level=0.8, dt=0.1)
+        assert b_inf == 0.0 and o_inf == -1, f"Exploration scheduler leaked into inference: boost={b_inf}, opt={o_inf}"
+        b_cbt, o_cbt = exp_sched.step(trainable=True, episode_id=1, exposed_threat=True, stagnation_level=0.8, dt=0.1)
+        assert b_cbt == 0.0 and o_cbt == -1, f"Exploration scheduler distorted active combat: boost={b_cbt}, opt={o_cbt}"
+        b_tr, o_tr = exp_sched.step(trainable=True, episode_id=1, exposed_threat=False, stagnation_level=0.0, dt=0.1)
+        assert b_tr >= 0.55 and o_tr in AdaptiveExplorationScheduler3D.TACTICAL_EXPLORE_POOL, (
+            f"Exploration scheduler failed warm-restart pulse: boost={b_tr}, opt={o_tr}"
+        )
+        # Carrier-aware exploration: holding BlitzCore restricts tactical option pool strictly to forward push (M0/M3)!
+        b_car, o_car = exp_sched.step(
+            trainable=True, episode_id=1, exposed_threat=False, stagnation_level=0.0, dt=0.1, carrying_objective=True
+        )
+        assert o_car in (-1, CAND_IDX_OBJECTIVE_ADVANCE, CAND_IDX_FLANK_DETOUR) and b_car <= b_tr * 0.55, (
+            f"Carrier exploration pulled BlitzCore carrier away from goal: boost={b_car}, opt={o_car}"
+        )
+        # Sharp Q-values where baseline `explore_boost=0.0` collapses to argmax must sample non-top1 under boost!
+        q_sharp = np.array([2.20, 1.45, 1.35, 1.50, 0.20, 1.40, 1.30, -0.50], dtype=np.float32)
+        pi_base = np.exp((q_sharp - np.max(q_sharp)) / 0.30)
+        pi_base /= np.sum(pi_base)
+        pi_boost = np.exp((q_sharp - np.max(q_sharp)) / (0.30 * (1.0 + 0.85 * b_tr)))
+        pi_boost /= np.sum(pi_boost)
+        base_picks = {select_policy_candidate(q_sharp, pi_base, trainable=True, rng_seed_val=100 + k, explore_boost=0.0) for k in range(40)}
+        boost_picks = {select_policy_candidate(q_sharp, pi_boost, trainable=True, rng_seed_val=100 + k, explore_boost=b_tr) for k in range(40)}
+        assert len(base_picks) == 1 and len(boost_picks) >= 3, (
+            f"Exploration boost failed to unlock sharp-Q diversity: base={base_picks}, boost={boost_picks}"
+        )
+
         print(
             "[PASS] Stage 7: N-Step 1s/3s Separation, Multi-Slot Isolation, Efference Sync, Causal PosEmb, "
             f"Oizumi-2016 Phi_G (`noise={phi_cn:.3f}b`, `split={phi_sp:.3f}b/mask={mask_sp}`, `ring={phi_rg:.2f}b`), "
             f"Fractional Calculus v2.3.2 (`ML={ml_long_heavy:.2f}>{ml_long_exp:.2f}`, `D^a={val_1s:.2f}`), "
+            f"Adaptive Exploration v2.4.1 (`picks={len(base_picks)}->{len(boost_picks)}`), "
             "Non-Blocking TCP Survival, BG Single-Count & POMDP/SafetyShield Verified."
         )
 

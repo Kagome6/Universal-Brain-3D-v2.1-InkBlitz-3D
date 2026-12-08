@@ -752,9 +752,12 @@ UB3D_API int ub3d_select_frontier_cell(
 namespace {
 
 constexpr float MLS_LAYER_MERGE_TOL_M = 1.15f;
+constexpr float MLS_GOAL_HEIGHT_TOL_M = 1.55f;
 constexpr float MLS_MIN_HEADROOM_M = 1.65f;
 constexpr float MLS_WALL_BAND_BELOW_M = 0.25f;
-constexpr float MLS_WALL_BAND_ABOVE_M = 1.55f;
+constexpr float MLS_WALL_BAND_ABOVE_M = 1.85f;
+constexpr float MLS_EYE_HEIGHT_STAND_M = 1.18f;
+constexpr float MLS_EYE_HEIGHT_SUBMERGED_M = 0.42f;
 
 inline int mls_resolve_layer(
     const uint8_t* occ_layers,
@@ -951,26 +954,41 @@ UB3D_API void ub3d_integrate_first_person_frame_mls(
         }
     }
 
+    const float eye_off_y = (surf_posture >= 0.84f) ? MLS_EYE_HEIGHT_SUBMERGED_M : MLS_EYE_HEIGHT_STAND_M;
+    const float eye_y = bel_y + eye_off_y;
+    const float eye_rel_y = ego_rel_y + eye_off_y;
+
     // Pass 1: Height-matched intermediate horizontal ray clearing
+    // NEVER allocates phantom floating sky layers in empty air!
     for (int idx = 0; idx < 256; ++idx) {
         float dm = dist_m[idx];
         float dy = dirs[idx * 3 + 1];
         float cw = conf_w[idx];
-        if (dm > 1.6f && std::abs(dy) < 0.45f && cw > 0.35f) {
+        if (dm > 1.6f && std::abs(dy) < 0.32f && cw > 0.35f) {
             float mx = bel_x + 0.55f * dm * dirs[idx * 3 + 0];
-            float my = bel_y + 0.55f * dm * dirs[idx * 3 + 1];
+            float my = eye_y + 0.55f * dm * dirs[idx * 3 + 1];
             float mz = bel_z + 0.55f * dm * dirs[idx * 3 + 2];
             int m_ix = clamp_int(int(std::floor((mx - wmin_x) / cell_w)), 0, n - 1);
             int m_iz = clamp_int(int(std::floor((mz - wmin_z) / cell_d)), 0, n - 1);
             int mcell = m_iz * n + m_ix;
-            float ry_i = clamp_f(my - wmin_y, -4.0f, 8.0f);
-            bool is_new = false;
-            int ml = mls_alloc_or_match_layer(occ_layers, elev_layers, L, nn, mcell, ry_i, is_new);
-            int mnode = ml * nn + mcell;
-            if (is_new) elev_layers[mnode] = ry_i;
-            wall_layers[mnode] = std::max(0.0f, wall_layers[mnode] - 0.18f);
-            if (wall_layers[mnode] < 0.45f) occ_layers[mnode] = 1;
-            if (visit_layers[mnode] < 0.55f) visit_layers[mnode] = 0.55f;
+            float ry_c = clamp_f(my - wmin_y, -4.0f, 8.0f);
+            bool matched_mid = false;
+            for (int l = 0; l < L; ++l) {
+                int mnode = l * nn + mcell;
+                if (occ_layers[mnode] == 0) continue;
+                float el = elev_layers[mnode];
+                if (ry_c >= (el - MLS_WALL_BAND_BELOW_M) && ry_c <= (el + MLS_WALL_BAND_ABOVE_M)) {
+                    wall_layers[mnode] = std::max(0.0f, wall_layers[mnode] - 0.18f);
+                    if (wall_layers[mnode] < 0.45f) occ_layers[mnode] = 1;
+                    if (visit_layers[mnode] < 0.55f) visit_layers[mnode] = 0.55f;
+                    matched_mid = true;
+                }
+            }
+            if (!matched_mid && occ_layers[mcell] == 0 && std::abs(ry_c - eye_rel_y) <= 0.65f) {
+                occ_layers[mcell] = 1;
+                elev_layers[mcell] = ego_rel_y;
+                if (visit_layers[mcell] < 0.55f) visit_layers[mcell] = 0.55f;
+            }
         }
     }
 
@@ -983,7 +1001,7 @@ UB3D_API void ub3d_integrate_first_person_frame_mls(
         float cw = conf_w[idx];
         if (nd > 0.03f && dm > 0.25f && cw > 0.30f && ny > 0.58f) {
             float hx = bel_x + dm * dirs[idx * 3 + 0];
-            float hy = bel_y + dm * dirs[idx * 3 + 1];
+            float hy = eye_y + dm * dirs[idx * 3 + 1];
             float hz = bel_z + dm * dirs[idx * 3 + 2];
             int f_ix = clamp_int(int(std::floor((hx - wmin_x) / cell_w)), 0, n - 1);
             int f_iz = clamp_int(int(std::floor((hz - wmin_z) / cell_d)), 0, n - 1);
@@ -1025,7 +1043,7 @@ UB3D_API void ub3d_integrate_first_person_frame_mls(
         float cw = conf_w[idx];
         if (nd > 0.03f && dm > 0.25f && cw > 0.30f && std::abs(ny) < 0.42f && sal < 0.70f) {
             float hx = bel_x + dm * dirs[idx * 3 + 0];
-            float hy = bel_y + dm * dirs[idx * 3 + 1];
+            float hy = eye_y + dm * dirs[idx * 3 + 1];
             float hz = bel_z + dm * dirs[idx * 3 + 2];
             int w_ix = clamp_int(int(std::floor((hx - wmin_x) / cell_w)), 0, n - 1);
             int w_iz = clamp_int(int(std::floor((hz - wmin_z) / cell_d)), 0, n - 1);
@@ -1044,8 +1062,10 @@ UB3D_API void ub3d_integrate_first_person_frame_mls(
                     matched_any = true;
                 }
             }
-            if (!matched_any && rel_wy < ego_rel_y + 1.65f) {
-                float est_base = std::max(0.0f, rel_wy - 0.60f);
+            if (!matched_any && rel_wy < ego_rel_y + 1.95f) {
+                float est_base = (rel_wy >= (ego_rel_y - MLS_WALL_BAND_BELOW_M) && rel_wy <= (ego_rel_y + MLS_WALL_BAND_ABOVE_M))
+                    ? ego_rel_y
+                    : std::max(0.0f, rel_wy - 0.80f);
                 bool is_new = false;
                 int wl = mls_alloc_or_match_layer(occ_layers, elev_layers, L, nn, wcell, est_base, is_new);
                 int wnode = wl * nn + wcell;
@@ -1148,7 +1168,7 @@ UB3D_API int ub3d_astar_tactical_step_mls(
         float elev_c = (occ_c != 0) ? elev_layers[cur.flat] : start_rel_y;
 
         if (cz == gz && cx == gx) {
-            if (!enforce_goal_y || occ_c == 0 || std::abs(elev_c - goal_rel_y) <= MLS_LAYER_MERGE_TOL_M) {
+            if (!enforce_goal_y || occ_c == 0 || std::abs(elev_c - goal_rel_y) <= MLS_GOAL_HEIGHT_TOL_M) {
                 reached_node = cur.flat;
                 break;
             }
@@ -1168,10 +1188,10 @@ UB3D_API int ub3d_astar_tactical_step_mls(
                 if (nl > 0 && occ_n == 0) continue;
 
                 float elev_n = (occ_n != 0) ? elev_layers[n_node] : elev_c;
-                bool goal_h_ok = (!enforce_goal_y) || (occ_n == 0) || (std::abs(elev_n - goal_rel_y) <= MLS_LAYER_MERGE_TOL_M);
+                bool goal_h_ok = (!enforce_goal_y) || (occ_n == 0) || (std::abs(elev_n - goal_rel_y) <= MLS_GOAL_HEIGHT_TOL_M);
                 if (occ_n == 2 && !(is_goal_cell && goal_h_ok)) continue;
 
-                if (occ_n == 1 && !mls_has_headroom(occ_layers, elev_layers, L, nn, nl, cell_base)) {
+                if (L > 1 && occ_n == 1 && !mls_has_headroom(occ_layers, elev_layers, L, nn, nl, cell_base)) {
                     continue;
                 }
 
@@ -1188,7 +1208,7 @@ UB3D_API int ub3d_astar_tactical_step_mls(
                 float s_neg = surf < 0.0f ? -surf : 0.0f;
                 float dh_pos = dh > 0.0f ? dh : 0.0f;
                 float step_cost = base_step * (1.0f - 0.25f * s_pos + 1.15f * s_neg + 0.65f * dh_pos + 1.35f * scar_layers[n_node]) + drop_pen;
-                if (occ_n == 0) step_cost += 0.85f * base_step;
+                if (occ_n == 0) step_cost += 0.35f * base_step;
 
                 if (tz >= 0) {
                     float rdz = float(nz - tz);
@@ -1342,10 +1362,10 @@ UB3D_API int ub3d_select_frontier_cell_mls(
                 float dist_c = std::hypot(float(ix - ego_ix), float(iz - ego_iz));
                 float vert_pen = 0.22f * std::abs(elev_layers[node] - ego_rel_y);
 
-                float sc = (unknown_weight * (0.30f * float(unk_adj) + 0.55f * stale) + turf_weight * unpainted) * lane_mult_grid[f]
+                float sc = (unknown_weight * (0.35f * float(unk_adj) + 0.55f * stale) + turf_weight * unpainted) * lane_mult_grid[f]
                          - 1.35f * dwell_layers[node]
                          - 1.25f * scar_layers[node]
-                         - 0.20f * dist_c
+                         - 0.16f * dist_c
                          - vert_pen;
 
                 if (l == committed_cl && iz == committed_cz && ix == committed_cx) {
@@ -1429,7 +1449,7 @@ UB3D_API void ub3d_directional_clearance_and_surface_mls(
             }
             if (occ_n == 1) {
                 float en = elev_layers[nnode];
-                if ((en - cur_e) > 0.62f || !mls_has_headroom(occ_layers, elev_layers, L, nn, nl, cell_base)) {
+                if ((en - cur_e) > 0.62f || (L > 1 && !mls_has_headroom(occ_layers, elev_layers, L, nn, nl, cell_base))) {
                     blocked_center = true;
                     break;
                 }

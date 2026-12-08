@@ -95,6 +95,7 @@ from task_profiles_3d import (
 )
 from universal_brain_3d_core import (
     ActionStagnationHomeostasis3D,
+    AdaptiveExplorationScheduler3D,
     BasalGanglia3DTimingEngineV2,
     Brain3DConfig,
     Cerebellar3DKinematicPredictorV2,
@@ -116,6 +117,7 @@ from universal_brain_3d_core import (
     compute_universal_memory_compass,
     create_runtime_strategy_controller,
     derive_ventral_fallback_from_dorsal_16,
+    evaluate_gwt_safety_shield_state,
     extract_5module_activity_vec,
     extract_brain_genes_from_cfg,
     is_windows_pid_alive,
@@ -1210,6 +1212,9 @@ class LocalCpuBrainAgentDriver:
         self.homeostasis = ActionStagnationHomeostasis3D(
             cfg.world_min, cfg.world_max, frac_alpha=float(getattr(cfg, "frac_memory_alpha", 0.52))
         )
+        self.explore_sched = AdaptiveExplorationScheduler3D(
+            seed=int(cfg.seed) + self.agent_state_id * 37, period_episodes=5
+        )
         self.strategy_ctrl = create_runtime_strategy_controller(cfg, slot_id=self.worker_id)
         self.latest_strategy_tag: str = ""
 
@@ -1536,6 +1541,16 @@ class LocalCpuBrainAgentDriver:
                 self.last_slot_valence = gwt_out["vis_slot_valence"].copy()
             if self.enable_mip_telemetry:
                 self.mod_hist.append(extract_5module_activity_vec(gwt_out, sp_out["mec_grid_code"], prop, mc24))
+            eff_cog_dt = dt * float(max(1, int(step_ctx.get("cog_stride", 4))))
+            _, exp_threat_now = evaluate_gwt_safety_shield_state(prop, self.cfg)
+            exp_boost, exp_opt_idx = self.explore_sched.step(
+                trainable=self.trainable,
+                episode_id=int(obs["episode_id"]),
+                exposed_threat=exp_threat_now,
+                stagnation_level=self.homeostasis.stagnation_level,
+                dt=eff_cog_dt,
+                carrying_objective=is_carrying_primary_objective(prop),
+            )
             mip_info: Dict[str, Any] = {}
             q_star, pi, phi_bits, fr_step, ent_norm, veto_act = compute_gene_modulated_mip_and_fr(
                 gwt_out["q_values"], gwt_out["survival_probs"], gwt_out["pred_adv_probs"],
@@ -1550,6 +1565,8 @@ class LocalCpuBrainAgentDriver:
                 strategic_caution_delta=strat_caut_d,
                 mip_info_out=mip_info,
                 compute_causal_mip=self.enable_mip_telemetry,
+                explore_boost=exp_boost,
+                explore_option_idx=exp_opt_idx,
             )
             self.prev_pi = pi.copy()
             self.latest_veto = bool(veto_act)
@@ -1584,7 +1601,15 @@ class LocalCpuBrainAgentDriver:
             if beta_t >= 0.999 or (beta_t > 0.01 and ((rng_seed * 1664525 + 1013904223) & 0xFFFF) < int(beta_t * 65535.0)):
                 c_idx = tidx
             else:
-                c_idx = select_policy_candidate(q_star, pi, trainable=self.trainable, rng_seed_val=rng_seed)
+                c_idx = select_policy_candidate(
+                    q_star,
+                    pi,
+                    trainable=self.trainable,
+                    rng_seed_val=rng_seed,
+                    explore_boost=exp_boost,
+                    exposed_threat=exp_threat_now,
+                )
+            self.explore_sched.record_choice(c_idx, ent_norm)
 
             if c_idx != int(gwt_out.get("prov_chosen_idx", -1)):
                 self._rpc(
@@ -1594,7 +1619,6 @@ class LocalCpuBrainAgentDriver:
                 )
 
             self.homeostasis.set_frac_alpha(float(getattr(self.cfg, "frac_memory_alpha", 0.52)))
-            eff_cog_dt = dt * float(max(1, int(step_ctx.get("cog_stride", 4))))
             r_int = self.homeostasis.update_and_compute_intrinsic(
                 episode_id=int(obs["episode_id"]),
                 pos_xz=sp_out["believed_self_pos"][[0, 2]],
@@ -2283,9 +2307,11 @@ def run_arena_slot_worker_process(
                 learner_driver.cfg.scaffold_prior_scale = 0.0
                 opp_driver.cfg.scaffold_prior_scale = 0.0
             learner_driver.rebind_brain(slot_id, eff_l_pol, eff_l_train)
+            learner_driver.explore_sched.set_external_boost(0.0 if is_spectate else float(g_cmd.get("explore_boost", 0.0)))
 
             eff_opp_pol = "pure_neural" if is_spectate else str(g_cmd.get("opp_policy_mode", cfg.policy_mode))
             opp_driver.rebind_brain(opp_brain_id, eff_opp_pol, False)
+            opp_driver.explore_sched.set_external_boost(0.0)
 
             ep_scores: List[float] = []
             stages_played: List[int] = []
@@ -2745,6 +2771,7 @@ def run_arena_slot_worker_process(
                 "episodes": len(ep_scores),
                 "stages_played": stages_played,
                 "transitions_sent": int(learner_driver.transitions_sent),
+                "mean_entropy": round(learner_driver.explore_sched.consume_mean_entropy(), 4),
             })
     finally:
         learner_driver.close()
@@ -2831,6 +2858,9 @@ def run_arena_pbt_coordinator(
     rng = np.random.default_rng(base_cfg.seed + 999)
     history: List[Dict[str, Any]] = []
     best_champ_elo = -1e9
+    best_champ_score = -1e9
+    stagnant_gens = 0
+    next_gen_plateau_boost = 0.0
 
     try:
         gpu_proc.start()
@@ -2901,6 +2931,12 @@ def run_arena_pbt_coordinator(
             for sg in slot_genes:
                 sg["scaffold_prior_scale"] = gen_scaf_scale
 
+            # v2.4.1 Adaptive & Periodic Exploration Boost (continual-learning warm-restart + periodic ripple + plateau pulse)
+            resume_boost = 0.55 if (resumed_from and g == 1) else (0.25 if (resumed_from and g == 2) else 0.0)
+            periodic_gen_boost = 0.35 if (g > 2 and (g % 4) == 0) else 0.0
+            gen_explore_boost = float(np.clip(max(resume_boost, next_gen_plateau_boost, periodic_gen_boost), 0.0, 1.0))
+            next_gen_plateau_boost = 0.0
+
             opp_meta_for_slot: Dict[int, Tuple[str, float, Optional[LeagueSnapshotEntry], int]] = {}
             for i in range(pop_n):
                 opp_shadow_slot = pop_n + i
@@ -2933,6 +2969,7 @@ def run_arena_pbt_coordinator(
                     "sleep_after_ep": bool(enable_sleep and int(sleep_epochs) > 0),
                     "multi_stage_eval": bool(multi_stage_eval),
                     "base_stage_id": int(getattr(base_cfg, "default_stage_id", 1)),
+                    "explore_boost": gen_explore_boost,
                 })
 
             _emit_pbt_stat({
@@ -3091,13 +3128,26 @@ def run_arena_pbt_coordinator(
                     slot_elos[loser_slot] = (1.0 - loser_alpha) * slot_elos[champ_slot] + loser_alpha * slot_elos[loser_slot]
                     _gpu_ctrl("set_slot_state", {"slot_id": loser_slot, "state": merged_state, "genes": mut_genes})
 
+            champ_sc_now = float(gen_results.get(champ_slot, {}).get("mean_score", 0.0))
+            pop_mean_ent = float(np.mean([float(gen_results.get(i, {}).get("mean_entropy", 0.50)) for i in range(pop_n)]))
+            if champ_sc_now > best_champ_score + 0.45:
+                best_champ_score = champ_sc_now
+                stagnant_gens = 0
+            else:
+                stagnant_gens += 1
+            if stagnant_gens >= 2 or pop_mean_ent < 0.22:
+                next_gen_plateau_boost = 0.65
+                stagnant_gens = 0
+
             gen_rec = {
                 "generation": g,
                 "champion_slot": champ_slot,
                 "champion_archetype": slot_genes[champ_slot]["archetype"],
                 "champion_elo": round(slot_elos[champ_slot], 2),
-                "champion_score": round(float(gen_results.get(champ_slot, {}).get("mean_score", 0.0)), 3),
+                "champion_score": round(champ_sc_now, 3),
                 "mean_sleep_loss": round(float(sleep_stat.get("mean_sleep_loss", 0.0)), 5),
+                "explore_boost": round(gen_explore_boost, 2),
+                "mean_entropy": round(pop_mean_ent, 3),
                 "league_size": len(league.snapshots),
                 "slots": [
                     {

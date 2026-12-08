@@ -188,15 +188,137 @@ class ActionStagnationHomeostasis3D:
         return float(np.clip(r_int, -0.06, 0.06))
 
 
+class AdaptiveExplorationScheduler3D:
+    """
+    v2.4.1 Adaptive & Periodic Non-Combat Exploration Scheduler (Training / Continual Learning ONLY):
+      - Strictly inactive (`boost == 0.0, option_idx == -1`) whenever `trainable == False` (inference/spectate).
+      - Prevents Q-collapse local optima & continual-learning rigidity via 3 synchronized mechanisms:
+        1. Periodic Episode Pulse (gentle wave + full tactical challenge pulse every `period_episodes`).
+        2. External Warm-Restart / PBT Plateau Pulse (`external_boost` from continual resume or score plateau).
+        3. Online Low-Entropy & Spatial Stagnation Trigger (`ent_ema < 0.26` or `stagnation > 0.30`).
+      - During strong pulses AND strictly when `not exposed_threat`, holds a coherent 3.5s option-level
+        tactical nudge toward the least-explored non-idle option (`M1/M3/M5/M6`) instead of noisy per-step jitter!
+    """
+
+    TACTICAL_EXPLORE_POOL = (
+        CAND_IDX_OBJECTIVE_ADVANCE,
+        CAND_IDX_FRONTIER_TURF,
+        CAND_IDX_FLANK_DETOUR,
+        CAND_IDX_SHIELD_OR_BURST,
+        CAND_IDX_RALLY_OR_PICKUP,
+    )
+    CARRIER_EXPLORE_POOL = (
+        CAND_IDX_OBJECTIVE_ADVANCE,
+        CAND_IDX_FLANK_DETOUR,
+    )
+
+    def __init__(self, seed: int = 42, period_episodes: int = 5):
+        self._seed = int(seed)
+        self.period_episodes = max(2, int(period_episodes))
+        self.episodes_seen: int = 0
+        self._last_ep_id: int = -1
+        self.external_boost: float = 0.0
+        self.ep_periodic_boost: float = 0.0
+        self.ent_ema: float = 0.55
+        self._ent_sum: float = 0.0
+        self._ent_cnt: int = 0
+        self._cand_counts = np.zeros(NUM_CANDIDATES, dtype=np.int32)
+        self._active_option_idx: int = -1
+        self._option_hold_sec: float = 0.0
+        self._option_seq: int = 0
+        self.last_boost: float = 0.0
+
+    def set_external_boost(self, boost: float) -> None:
+        self.external_boost = float(np.clip(boost, 0.0, 1.0))
+
+    def consume_mean_entropy(self) -> float:
+        if self._ent_cnt <= 0:
+            return float(self.ent_ema)
+        val = self._ent_sum / float(self._ent_cnt)
+        self._ent_sum = 0.0
+        self._ent_cnt = 0
+        return float(val)
+
+    def record_choice(self, chosen_idx: int, ent_norm: float) -> None:
+        if 0 <= int(chosen_idx) < NUM_CANDIDATES:
+            self._cand_counts[int(chosen_idx)] += 1
+        if math.isfinite(float(ent_norm)):
+            e_c = float(np.clip(ent_norm, 0.0, 1.0))
+            self.ent_ema = 0.94 * self.ent_ema + 0.06 * e_c
+            self._ent_sum += e_c
+            self._ent_cnt += 1
+
+    def step(
+        self,
+        *,
+        trainable: bool,
+        episode_id: int,
+        exposed_threat: bool,
+        stagnation_level: float,
+        dt: float,
+        carrying_objective: bool = False,
+    ) -> Tuple[float, int]:
+        if not trainable:
+            self.last_boost = 0.0
+            self._active_option_idx = -1
+            self._option_hold_sec = 0.0
+            return 0.0, -1
+
+        if int(episode_id) != self._last_ep_id:
+            self._last_ep_id = int(episode_id)
+            self.episodes_seen += 1
+            self._cand_counts.fill(0)
+            self._active_option_idx = -1
+            self._option_hold_sec = 0.0
+            if (self.episodes_seen % self.period_episodes) == 0:
+                self.ep_periodic_boost = 0.52
+            else:
+                phase = 2.0 * math.pi * float(self.episodes_seen % self.period_episodes) / float(self.period_episodes)
+                self.ep_periodic_boost = 0.14 * 0.5 * (1.0 - math.cos(phase))
+
+        low_ent_boost = float(np.clip((0.26 - self.ent_ema) / 0.18, 0.0, 1.0)) * 0.45
+        stag_boost = float(np.clip((float(stagnation_level) - 0.30) / 0.50, 0.0, 1.0)) * 0.35
+        raw_boost = float(np.clip(max(self.external_boost, self.ep_periodic_boost) + 0.65 * low_ent_boost + 0.50 * stag_boost, 0.0, 1.0))
+        if carrying_objective:
+            # Keep BlitzCore carriers focused on reaching the goal pedestal (explore direct vs flank push only!)
+            raw_boost *= 0.50
+        self.last_boost = raw_boost
+
+        # Never distort active gunfights or emergency evasion under exposed threat!
+        if exposed_threat:
+            return 0.0, -1
+
+        active_pool = self.CARRIER_EXPLORE_POOL if carrying_objective else self.TACTICAL_EXPLORE_POOL
+        if raw_boost >= 0.32:
+            if self._option_hold_sec <= 0.0 or self._active_option_idx not in active_pool:
+                self._option_seq += 1
+                rot = (self._seed + self.episodes_seen * 7 + self._option_seq * 3) % len(active_pool)
+                ordered_pool = active_pool[rot:] + active_pool[:rot]
+                best_opt = min(ordered_pool, key=lambda idx: int(self._cand_counts[idx]))
+                self._active_option_idx = int(best_opt)
+                self._option_hold_sec = 3.5
+            else:
+                self._option_hold_sec = max(0.0, self._option_hold_sec - max(0.02, float(dt)))
+            return raw_boost, int(self._active_option_idx)
+
+        self._active_option_idx = -1
+        self._option_hold_sec = 0.0
+        return raw_boost, -1
+
+
 def select_policy_candidate(
     q_star: np.ndarray,
     policy_probs: np.ndarray,
     trainable: bool,
     rng_seed_val: int,
+    explore_boost: float = 0.0,
+    exposed_threat: bool = False,
 ) -> int:
     """
     Top-K Masked Boltzmann action selection preventing deterministic `argmax` lock-in:
-      - During training (`trainable=True`): samples from top-4 plausible candidates (`pi >= 0.06`).
+      - During training (`trainable=True`): samples from top-4 plausible candidates (`pi >= 0.06`),
+        and when non-combat `explore_boost > 0` relaxes both K (`4 -> 6`) and the top-1 ratio cutoff
+        so sharp continually-trained Q-values still sample alternative routes/tactics!
       - During inference (`trainable=False`): greedy when decisive, soft tie-break when top candidates tie.
     """
     q = np.asarray(q_star, dtype=np.float32).reshape(NUM_CANDIDATES)
@@ -211,9 +333,13 @@ def select_policy_candidate(
         p1 = 1.0 / (1.0 + math.exp(-float(q[top1] - q[top2]) / 0.10))
         return top1 if u < p1 else top2
 
+    eb = 0.0 if exposed_threat else float(np.clip(explore_boost, 0.0, 1.0))
+    top_k = min(6 if eb >= 0.30 else 4, NUM_CANDIDATES)
+    min_floor = 0.025 if eb >= 0.30 else 0.06
+    rel_ratio = max(0.04, 0.20 - 0.15 * eb)
     keep = np.zeros(NUM_CANDIDATES, dtype=np.float32)
-    thresh = max(0.06, 0.20 * float(pi[top1]))
-    for rank_i in range(min(4, NUM_CANDIDATES)):
+    thresh = max(min_floor, rel_ratio * float(pi[top1]))
+    for rank_i in range(top_k):
         idx = int(order[rank_i])
         if rank_i == 0 or float(pi[idx]) >= thresh:
             keep[idx] = max(1e-6, float(pi[idx]))
@@ -483,6 +609,8 @@ def compute_gene_modulated_mip_and_fr(
     strategic_caution_delta: float = 0.0,
     mip_info_out: Optional[Dict[str, Any]] = None,
     compute_causal_mip: bool = True,
+    explore_boost: float = 0.0,
+    explore_option_idx: int = -1,
 ) -> Tuple[np.ndarray, np.ndarray, float, float, float, bool]:
     """
     Compute Gene-Modulated Effective Utility `mip_q_star[8]`, Boltzmann Policy `policy_probs[8]`,
@@ -592,11 +720,19 @@ def compute_gene_modulated_mip_and_fr(
         q_star[CAND_IDX_EVADE_REFUGE] = float(np.max(q_star)) + 0.75
         veto_triggered = True
 
+    eb = 0.0 if exposed_threat else float(np.clip(explore_boost, 0.0, 1.0))
+    if eb > 0.0 and 0 <= int(explore_option_idx) < NUM_CANDIDATES:
+        opt_i = int(explore_option_idx)
+        if int(verbs[opt_i]) != VERB_IDLE_OBSERVE and float(surv[opt_i]) >= veto_thresh:
+            q_star[opt_i] += 0.26 * eb
+
     temp = max(0.12, float(cfg.policy_temp))
     if (not exposed_threat) and math.isfinite(self_surprise):
         eff_temp = temp * (1.0 + 0.22 * float(np.clip(self_surprise - 0.12, 0.0, 1.0)))
     else:
         eff_temp = temp
+    if eb > 0.0:
+        eff_temp = eff_temp * (1.0 + 0.85 * eb)
     logits = (q_star - float(np.max(q_star))) / eff_temp
     exp_l = np.exp(np.clip(logits, -20.0, 0.0))
     pi = (exp_l / max(1e-8, float(np.sum(exp_l)))).astype(np.float32)
@@ -836,6 +972,9 @@ def run_conscious_gwt_3d_process(
     homeostasis = ActionStagnationHomeostasis3D(
         cfg.world_min, cfg.world_max, frac_alpha=float(getattr(cfg, "frac_memory_alpha", 0.52))
     )
+    explore_sched = AdaptiveExplorationScheduler3D(seed=int(cfg.seed) + 17, period_episodes=5)
+    if bool(getattr(cfg, "load_weights_path", "")):
+        explore_sched.set_external_boost(0.35)
     strategy_ctrl = create_runtime_strategy_controller(cfg, slot_id=0)
     ventral_prev: Dict[str, Any] = {}
     pending_tr: Optional[Dict[str, Any]] = None
@@ -980,6 +1119,15 @@ def run_conscious_gwt_3d_process(
                     if st_out["peace_goal_mode_override"] is not None and eff_topdown_mode == GOAL_MODE_BALANCED_EXPLORE:
                         eff_topdown_mode = int(st_out["peace_goal_mode_override"])
 
+            _, exp_threat_now = evaluate_gwt_safety_shield_state(proprio, cfg)
+            exp_boost, exp_opt_idx = explore_sched.step(
+                trainable=bool(learn_on),
+                episode_id=ep_id,
+                exposed_threat=exp_threat_now,
+                stagnation_level=homeostasis.stagnation_level,
+                dt=dt,
+                carrying_objective=is_carrying_primary_objective(proprio),
+            )
             mip_info: Dict[str, Any] = {}
             q_star, pi, phi_bits, fr_step, ent_norm, veto_act = compute_gene_modulated_mip_and_fr(
                 gwt_out["q_values"],
@@ -1001,6 +1149,8 @@ def run_conscious_gwt_3d_process(
                 strategic_objective_mult=strat_obj_m,
                 strategic_caution_delta=strat_caut_d,
                 mip_info_out=mip_info,
+                explore_boost=exp_boost,
+                explore_option_idx=exp_opt_idx,
             )
             prev_pi = pi.copy()
             last_veto_act = bool(veto_act)
@@ -1016,7 +1166,15 @@ def run_conscious_gwt_3d_process(
             elif beta_t > 0.01 and ((tick_now * 1103515245 + 12345) & 0xFFFF) < int(beta_t * 65535.0):
                 chosen_idx = teacher_idx
             else:
-                chosen_idx = select_policy_candidate(q_star, pi, trainable=bool(learn_on), rng_seed_val=tick_now + ep_id * 97)
+                chosen_idx = select_policy_candidate(
+                    q_star,
+                    pi,
+                    trainable=bool(learn_on),
+                    rng_seed_val=tick_now + ep_id * 97,
+                    explore_boost=exp_boost,
+                    exposed_threat=exp_threat_now,
+                )
+            explore_sched.record_choice(chosen_idx, ent_norm)
 
             # Immediate step-t efference-copy synchronization whenever Veto / Boltzmann / DAgger chose a non-provisional action!
             if chosen_idx != int(gwt_out.get("prov_chosen_idx", -1)):
