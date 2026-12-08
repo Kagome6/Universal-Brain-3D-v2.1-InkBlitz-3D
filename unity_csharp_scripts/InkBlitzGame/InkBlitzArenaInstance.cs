@@ -52,6 +52,9 @@ namespace InkBlitz3D
         private float _prevPushTeamB = 0f;
         private InkBlitzPlayerAgent _activeCarryAgent = null;
         private float _activeCarryBestPot = 0f;
+        private float _activeCarryPrevPot = 0f;
+        private float _powerPlayTimerTeamA = 0f;
+        private float _powerPlayTimerTeamB = 0f;
         private float _overtimeElapsed = 0f;
         private float _overtimePickupGraceRemaining = 0f;
         private int _overtimeTrailingTeam = 0;
@@ -439,12 +442,47 @@ namespace InkBlitz3D
                 return;
 
             Vector3 explodePos = carrier.transform.position;
+            float carrierPush01 = ComputeCarrierPush01(carrier);
             int team = carrier.teamId;
             blitzCore?.ResetToCenter();
             carrier.EnterRespawnState(settings.respawnDurationSec);
-            carrier.brainBridge?.AddStepReward(settings.deathPenalty);
+            float deathPen = (!carrier.IsScriptedSupportBot && carrierPush01 < 0.35f)
+                ? settings.carrierOwnHalfDeathPenalty
+                : settings.deathPenalty;
+            carrier.brainBridge?.AddStepReward(deathPen);
             audioSystem?.EmitSound(explodePos, -team, 1.0f, 0.45f);
             audioSystem?.PlaySplatSfx(explodePos, false);
+        }
+
+        public bool IsEndgame => isOvertime || (settings != null && matchTimeRemaining <= settings.endgameThresholdSec);
+
+        public int GetTeamLeadSign(int teamId)
+        {
+            float ourBest = (teamId > 0) ? bestProgressTeamA : bestProgressTeamB;
+            float oppBest = (teamId > 0) ? bestProgressTeamB : bestProgressTeamA;
+            if (ourBest > oppBest + 0.005f) return 1;
+            if (oppBest > ourBest + 0.005f) return -1;
+            return 0;
+        }
+
+        public float GetPowerPlayMultiplier(int teamId)
+        {
+            float timer = (teamId > 0) ? _powerPlayTimerTeamA : _powerPlayTimerTeamB;
+            return (timer > 0f && settings != null) ? Mathf.Max(1.0f, settings.powerPlayRewardMultiplier) : 1.0f;
+        }
+
+        public float GetDefenseSplatMultiplier(int teamId)
+        {
+            if (settings == null) return 1.0f;
+            return (IsEndgame && GetTeamLeadSign(teamId) > 0) ? Mathf.Max(1.0f, settings.endgameLeadRoleMultiplier) : 1.0f;
+        }
+
+        public float GetObjectivePushMultiplier(int teamId)
+        {
+            if (settings == null) return 1.0f;
+            float pp = GetPowerPlayMultiplier(teamId);
+            float eg = (IsEndgame && GetTeamLeadSign(teamId) < 0) ? Mathf.Max(1.0f, settings.endgameLeadRoleMultiplier) : 1.0f;
+            return Mathf.Min(1.60f, pp * eg);
         }
 
         public void RefreshArenaEntities()
@@ -467,6 +505,13 @@ namespace InkBlitz3D
             var res = turfGrid.PaintCircle(worldPos, radiusM, teamId);
             if (creditee != null && res.newlyExploredCells > 0)
                 creditee.AddExploreCells(res.newlyExploredCells);
+            if (creditee != null && !creditee.IsScriptedSupportBot && res.overwrittenEnemyCells > 0 && settings != null && settings.homeTurfReclaimCellReward > 0f)
+            {
+                Vector3 loc = worldPos - transform.position;
+                float forwardZ = (teamId > 0) ? loc.z : -loc.z;
+                if (forwardZ <= 3.5f)
+                    creditee.AddHomeTurfReclaimReward(res.overwrittenEnemyCells * settings.homeTurfReclaimCellReward, settings.maxHomeTurfReclaimRewardPerMatch);
+            }
         }
 
         public void OnProjectileHitAgent(InkBlitzPlayerAgent shooter, InkBlitzPlayerAgent victim, float damage, Vector3 hitPos, bool isSplash)
@@ -477,6 +522,8 @@ namespace InkBlitz3D
             if (!splatted) return;
 
             bool wasCarrier = victim.isCarryingObjective;
+            float victimPush01 = wasCarrier ? ComputeCarrierPush01(victim) : 0f;
+            float victimRecentBest = victim.RecentBestProgressGain;
             Vector3 dropWorldPos = victim.transform.position;
             float respawnDur = victim.IsScriptedSupportBot ? settings.supportBotRespawnSec : settings.respawnDurationSec;
             victim.EnterRespawnState(respawnDur);
@@ -485,12 +532,38 @@ namespace InkBlitz3D
 
             if (shooter != null && shooter.teamId != victim.teamId)
             {
-                float reward = victim.IsScriptedSupportBot
-                    ? settings.splatSupportBotReward
-                    : (wasCarrier ? settings.splatEnemyCarrierReward : settings.splatStandardReward);
+                if (!victim.IsScriptedSupportBot)
+                {
+                    if (shooter.teamId > 0) _powerPlayTimerTeamA = Mathf.Max(_powerPlayTimerTeamA, settings.powerPlayWindowSec);
+                    else _powerPlayTimerTeamB = Mathf.Max(_powerPlayTimerTeamB, settings.powerPlayWindowSec);
+                }
+
+                float reward;
+                if (victim.IsScriptedSupportBot)
+                {
+                    reward = settings.splatSupportBotReward;
+                }
+                else if (wasCarrier)
+                {
+                    float clutch = (victimPush01 >= 0.65f) ? settings.clutchDefenseBonus : 0f;
+                    reward = (settings.splatEnemyCarrierReward + clutch) * GetDefenseSplatMultiplier(shooter.teamId);
+                }
+                else
+                {
+                    reward = settings.splatStandardReward;
+                }
                 shooter.brainBridge?.AddStepReward(reward);
             }
-            victim.brainBridge?.AddStepReward(settings.deathPenalty);
+
+            float deathPen = settings.deathPenalty;
+            if (wasCarrier && !victim.IsScriptedSupportBot)
+            {
+                if (victimPush01 < 0.35f)
+                    deathPen = settings.carrierOwnHalfDeathPenalty;
+                else if (victimRecentBest >= 0.06f && victimPush01 >= 0.45f)
+                    deathPen = settings.highValuePushDeathPenalty;
+            }
+            victim.brainBridge?.AddStepReward(deathPen);
             audioSystem?.EmitSound(hitPos, victim.teamId, 0.90f, 0.35f);
             audioSystem?.PlaySplatSfx(hitPos, victim.IsScriptedSupportBot);
         }
@@ -780,25 +853,38 @@ namespace InkBlitz3D
 
         private void UpdateObjectiveAndMatchState(float dt)
         {
+            if (_powerPlayTimerTeamA > 0f) _powerPlayTimerTeamA = Mathf.Max(0f, _powerPlayTimerTeamA - dt);
+            if (_powerPlayTimerTeamB > 0f) _powerPlayTimerTeamB = Mathf.Max(0f, _powerPlayTimerTeamB - dt);
+
             if (blitzCore != null && blitzCore.State == BlitzCoreState.Carried && blitzCore.Carrier != null)
             {
                 InkBlitzPlayerAgent carrier = blitzCore.Carrier;
                 float pot01 = ComputeFullArenaCarrierPotential01(carrier, out float distToGoal, out float vertDelta);
                 float push01 = ComputeCarrierPush01(carrier);
 
-                // Initialize per-carry monotonic high-water potential at exact pickup spot (zero oscillation farming, works across full arena!)
+                // Initialize per-carry monotonic high-water potential (attackers) + symmetric zero-sum PBRS (defenders)
                 if (_activeCarryAgent != carrier)
                 {
                     _activeCarryAgent = carrier;
                     _activeCarryBestPot = pot01;
+                    _activeCarryPrevPot = pot01;
                 }
-                else if (pot01 > _activeCarryBestPot)
+                else
                 {
-                    float deltaPot = pot01 - _activeCarryBestPot;
-                    _activeCarryBestPot = pot01;
-                    AddTeamReward(carrier.teamId, settings.advancePotentialScale * deltaPot);
+                    float symDeltaPot = pot01 - _activeCarryPrevPot;
+                    _activeCarryPrevPot = pot01;
+                    if (Mathf.Abs(symDeltaPot) > 1e-5f && settings.defensePotentialScale > 0f)
+                        AddTeamReward(-carrier.teamId, -settings.defensePotentialScale * symDeltaPot);
+
+                    if (pot01 > _activeCarryBestPot)
+                    {
+                        float deltaPot = pot01 - _activeCarryBestPot;
+                        _activeCarryBestPot = pot01;
+                        AddTeamReward(carrier.teamId, settings.advancePotentialScale * deltaPot);
+                    }
                 }
 
+                float pushMult = GetObjectivePushMultiplier(carrier.teamId);
                 if (carrier.teamId > 0)
                 {
                     _prevPushTeamA = push01;
@@ -806,7 +892,8 @@ namespace InkBlitz3D
                     {
                         float deltaBest = push01 - bestProgressTeamA;
                         bestProgressTeamA = push01;
-                        AddTeamReward(1, settings.bestProgressBonusScale * deltaBest);
+                        carrier.RecordBestProgressContribution(deltaBest);
+                        AddTeamReward(1, settings.bestProgressBonusScale * deltaBest * pushMult);
                         AddTeamReward(-1, -settings.enemyBestProgressPenaltyScale * deltaBest);
                     }
 
@@ -824,7 +911,8 @@ namespace InkBlitz3D
                     {
                         float deltaBest = push01 - bestProgressTeamB;
                         bestProgressTeamB = push01;
-                        AddTeamReward(-1, settings.bestProgressBonusScale * deltaBest);
+                        carrier.RecordBestProgressContribution(deltaBest);
+                        AddTeamReward(-1, settings.bestProgressBonusScale * deltaBest * pushMult);
                         AddTeamReward(1, -settings.enemyBestProgressPenaltyScale * deltaBest);
                     }
 
@@ -840,6 +928,7 @@ namespace InkBlitz3D
             {
                 _activeCarryAgent = null;
                 _activeCarryBestPot = 0f;
+                _activeCarryPrevPot = 0f;
                 _prevPushTeamA = 0f;
                 _prevPushTeamB = 0f;
             }
@@ -949,6 +1038,9 @@ namespace InkBlitz3D
             _prevPushTeamB = 0f;
             _activeCarryAgent = null;
             _activeCarryBestPot = 0f;
+            _activeCarryPrevPot = 0f;
+            _powerPlayTimerTeamA = 0f;
+            _powerPlayTimerTeamB = 0f;
             _radioLastPacket.Clear();
             _radioLastEmitTick.Clear();
 

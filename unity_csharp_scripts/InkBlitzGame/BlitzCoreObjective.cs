@@ -360,7 +360,7 @@ namespace InkBlitz3D
                 bool attackerOnPopTeam = attacker != null && ((attacker.teamId > 0) == (popTeam > 0));
                 arena.TurfPaint(transform.position, cfg.blitzCoreShieldPopRadiusM, popTeam, attackerOnPopTeam ? attacker : null);
                 if (attackerOnPopTeam && attacker.brainBridge != null)
-                    attacker.brainBridge.AddStepReward(cfg.shieldPopReward);
+                    attacker.brainBridge.AddStepReward(cfg.shieldPopReward * arena.GetPowerPlayMultiplier(popTeam));
 
                 for (int i = 0; i < arena.agents.Count; i++)
                 {
@@ -501,7 +501,8 @@ namespace InkBlitz3D
                     claimer.carrierHoldTimeRemaining = CarrierHoldTimer;
                     if (!_pickupRewardGrantedThisPop && claimer.brainBridge != null)
                     {
-                        claimer.brainBridge.AddStepReward(cfg.claimObjectiveReward);
+                        float claimMult = (arena != null) ? arena.GetObjectivePushMultiplier(claimer.teamId) : 1.0f;
+                        claimer.brainBridge.AddStepReward(cfg.claimObjectiveReward * claimMult);
                         _pickupRewardGrantedThisPop = true;
                     }
                     if (!_enemyPickupPenaltyGrantedThisPop && arena != null)

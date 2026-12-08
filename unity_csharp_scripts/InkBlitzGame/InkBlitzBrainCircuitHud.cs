@@ -516,14 +516,19 @@ namespace InkBlitz3D
                 }
             }
 
-            // Instantaneous spread & error metrics
+            // Instantaneous spread & error metrics:
+            // Measure active tactical Q-discrimination across `M0..M6` (excluding `M7: IdleObserve`, which `cf_loss` always suppresses),
+            // while monitoring `qAbsMax` across all 8 candidates for numerical divergence/spike safety!
             float qMin = s.qValues[0], qMax = s.qValues[0], qAbsMax = Mathf.Abs(s.qValues[0]);
             float maxPi = s.policyProbs[0];
             for (int c = 1; c < 8; c++)
             {
                 float q = s.qValues[c];
-                if (q < qMin) qMin = q;
-                if (q > qMax) qMax = q;
+                if (c < 7)
+                {
+                    if (q < qMin) qMin = q;
+                    if (q > qMax) qMax = q;
+                }
                 if (Mathf.Abs(q) > qAbsMax) qAbsMax = Mathf.Abs(q);
                 if (s.policyProbs[c] > maxPi) maxPi = s.policyProbs[c];
             }

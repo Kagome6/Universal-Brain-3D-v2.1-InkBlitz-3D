@@ -72,8 +72,14 @@ namespace InkBlitz3D
         private Vector3 _velocity = Vector3.zero;
         private int _pendingNewlyExploredCells = 0;
         private uint _shotSpreadCounter = 0;
+        private bool _armedTacticalSurvivalRecovery = false;
+        private float _survivalRecoveryCooldown = 0f;
+        private float _homeTurfReclaimRewardAccThisMatch = 0f;
+        private float _recentBestProgressGain = 0f;
+        private float _recentBestProgressTimer = 0f;
 
         public Vector3 Velocity => _velocity;
+        public float RecentBestProgressGain => _recentBestProgressTimer > 0f ? _recentBestProgressGain : 0f;
         public Vector3 VisualWorldPosition { get; private set; }
         public float InkTank01 => inkTank01;
         public float SubmergeStamina01 => (_settings != null && _settings.maxSubmergeDurationSec > 0.05f)
@@ -215,6 +221,9 @@ namespace InkBlitz3D
             deflectTimeRemaining = 0f;
             _parryFlashTimer = 0f;
             _parryRewardsRemainingThisBuff = 0;
+            _armedTacticalSurvivalRecovery = false;
+            _recentBestProgressGain = 0f;
+            _recentBestProgressTimer = 0f;
             currentVerb = UniversalBrainBridge3D.VERB_IDLE_OBSERVE;
             _fireCooldown = 0f;
             _hpRegenDelayTimer = 0f;
@@ -226,6 +235,11 @@ namespace InkBlitz3D
             _smoothedEyeOffsetY = 1.18f;
             _velocity = Vector3.zero;
             _pendingNewlyExploredCells = 0;
+            _armedTacticalSurvivalRecovery = false;
+            _survivalRecoveryCooldown = 0f;
+            _homeTurfReclaimRewardAccThisMatch = 0f;
+            _recentBestProgressGain = 0f;
+            _recentBestProgressTimer = 0f;
             _commandedMoveTarget = _spawnWorldPos;
             _commandedSpeedScale = 0.85f;
             _commandedAimYawRad = Mathf.Atan2(-spawnLocal.x, -spawnLocal.z);
@@ -315,6 +329,23 @@ namespace InkBlitz3D
             return c;
         }
 
+        public void RecordBestProgressContribution(float deltaBest)
+        {
+            if (deltaBest <= 0f) return;
+            _recentBestProgressGain += deltaBest;
+            _recentBestProgressTimer = 4.0f;
+        }
+
+        public void AddHomeTurfReclaimReward(float rawReward, float maxCapPerMatch)
+        {
+            if (isSupportTrooperBot || rawReward <= 0f || maxCapPerMatch <= 0f) return;
+            float remaining = Mathf.Max(0f, maxCapPerMatch - _homeTurfReclaimRewardAccThisMatch);
+            if (remaining <= 1e-5f) return;
+            float grant = Mathf.Min(rawReward, remaining);
+            _homeTurfReclaimRewardAccThisMatch += grant;
+            brainBridge?.AddStepReward(grant);
+        }
+
         public bool TakeDamage(float amount)
         {
             if (isRespawning || amount <= 0f)
@@ -322,6 +353,12 @@ namespace InkBlitz3D
             hp = Mathf.Max(0f, hp - amount);
             float delaySec = (_settings != null) ? Mathf.Max(0f, _settings.damageHpRegenDelaySec) : 1.0f;
             _hpRegenDelayTimer = Mathf.Max(_hpRegenDelayTimer, delaySec);
+            if (!isSupportTrooperBot && hp > 0f && _survivalRecoveryCooldown <= 0f)
+            {
+                float hpRatio = hp / Mathf.Max(1f, EffectiveMaxHp);
+                if (hpRatio <= 0.35f)
+                    _armedTacticalSurvivalRecovery = true;
+            }
             return hp <= 0f;
         }
 
@@ -418,6 +455,9 @@ namespace InkBlitz3D
             deflectTimeRemaining = 0f;
             _parryFlashTimer = 0f;
             _parryRewardsRemainingThisBuff = 0;
+            _armedTacticalSurvivalRecovery = false;
+            _recentBestProgressGain = 0f;
+            _recentBestProgressTimer = 0f;
 
             if (entityTag != null)
             {
@@ -507,6 +547,14 @@ namespace InkBlitz3D
                 _hpRegenDelayTimer = Mathf.Max(0f, _hpRegenDelayTimer - dt);
             if (_parryFlashTimer > 0f)
                 _parryFlashTimer = Mathf.Max(0f, _parryFlashTimer - dt);
+            if (_survivalRecoveryCooldown > 0f)
+                _survivalRecoveryCooldown = Mathf.Max(0f, _survivalRecoveryCooldown - dt);
+            if (_recentBestProgressTimer > 0f)
+            {
+                _recentBestProgressTimer = Mathf.Max(0f, _recentBestProgressTimer - dt);
+                if (_recentBestProgressTimer <= 0f)
+                    _recentBestProgressGain = 0f;
+            }
 
             if (isCarryingObjective && deflectTimeRemaining > 0f)
             {
@@ -749,6 +797,14 @@ namespace InkBlitz3D
                     hp = Mathf.Min(maxHpCap, hp + _settings.swimHpRegenPerSec * dt);
                 else
                     hp = Mathf.Min(maxHpCap, hp + _settings.humanHpRegenPerSec * dt);
+
+                if (_armedTacticalSurvivalRecovery && !isSupportTrooperBot && (hp / Mathf.Max(1f, maxHpCap)) >= 0.80f)
+                {
+                    _armedTacticalSurvivalRecovery = false;
+                    _survivalRecoveryCooldown = Mathf.Max(2.0f, _settings.tacticalSurvivalCooldownSec);
+                    if (_settings.tacticalSurvivalRecoveryReward > 0f)
+                        brainBridge?.AddStepReward(_settings.tacticalSurvivalRecoveryReward);
+                }
             }
         }
 

@@ -147,7 +147,7 @@ namespace InkBlitz3D
         public float shieldPopReward = 1.5f;
         public float claimObjectiveReward = 1.20f;
         public float enemyClaimObjectivePenalty = -0.80f;
-        public float advancePotentialScale = 3.2f;
+        public float advancePotentialScale = 5.2f;
         public float bestProgressBonusScale = 8.5f;
         public float enemyBestProgressPenaltyScale = 4.0f;
         public float splatEnemyCarrierReward = 6.0f;
@@ -157,6 +157,20 @@ namespace InkBlitz3D
         public float timeoutWinReward = 20.0f;
         public float matchLossPenalty = -20.0f;
         public float knockoutLossPenalty = -32.0f;
+
+        [Header("v2.4.1 Rainmaker Strategic Anti-Hack Rewards")]
+        public float clutchDefenseBonus = 3.0f;
+        public float defensePotentialScale = 1.6f;
+        public float tacticalSurvivalRecoveryReward = 0.65f;
+        public float tacticalSurvivalCooldownSec = 12.0f;
+        public float homeTurfReclaimCellReward = 0.015f;
+        public float maxHomeTurfReclaimRewardPerMatch = 1.50f;
+        public float powerPlayWindowSec = 7.5f;
+        public float powerPlayRewardMultiplier = 1.35f;
+        public float carrierOwnHalfDeathPenalty = -4.5f;
+        public float highValuePushDeathPenalty = -1.8f;
+        public float endgameThresholdSec = 25.0f;
+        public float endgameLeadRoleMultiplier = 1.30f;
 
         [Header("3D Counter-Tennis / Deflect Power-Up (Late-Game / Stalemate Only)")]
         public float deflectAppearRemainingSec = 22.0f; // Spawns ONLY when match drags to <= 22s left or Overtime!
