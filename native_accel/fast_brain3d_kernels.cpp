@@ -902,15 +902,13 @@ UB3D_API void ub3d_integrate_first_person_frame_mls(
         int jx = ego_ix + ndx4[k];
         if (jz >= 0 && jz < n && jx >= 0 && jx < n) {
             int jcell = jz * n + jx;
-            bool jnew = false;
-            int jl = mls_alloc_or_match_layer(occ_layers, elev_layers, L, nn, jcell, ego_rel_y, jnew);
+            int jl = mls_resolve_layer(occ_layers, elev_layers, L, nn, jcell, ego_rel_y);
             int jnode = jl * nn + jcell;
-            if (jnew || occ_layers[jnode] == 0) {
-                occ_layers[jnode] = 1;
-                elev_layers[jnode] = ego_rel_y;
+            // Never overwrite UNKNOWN adjacent cells to FREE (avoids punching holes through thin Stage-3 walls!)
+            if (occ_layers[jnode] == 1) {
+                if (visit_layers[jnode] < 0.88f) visit_layers[jnode] = 0.88f;
+                dwell_layers[jnode] = std::min(2.5f, dwell_layers[jnode] + 0.24f * dt);
             }
-            if (visit_layers[jnode] < 0.88f) visit_layers[jnode] = 0.88f;
-            dwell_layers[jnode] = std::min(2.5f, dwell_layers[jnode] + 0.24f * dt);
         }
     }
 

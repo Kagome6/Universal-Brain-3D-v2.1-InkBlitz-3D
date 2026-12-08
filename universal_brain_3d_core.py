@@ -515,13 +515,14 @@ def _gpu_isolated_stage5_and_6_worker(tmp_dir: str, out_q: mp.Queue) -> None:
     sleep_res = engine.run_sleep_consolidation(epochs=4)
     gwt_norm_mean = float(engine.models["gwt"].broadcast_norm.weight.mean().item())
 
-    # 4.5 Verify Stage-2 Fixes: Multi-Slot N-Step Isolation, 1-Step vs 3-Step Next-State Separation,
+    # 4.5 Verify Stage-2 Fixes: Multi-Slot N-Step Isolation, 1-Step vs N-Step Next-State Separation,
     #     Efference-Copy `notify_chosen_action` Non-Overwrite, PER IS Weights & StrategicTransformer PosEmb!
     engine.replay.clear()
     engine.cfg.online_update_interval = 9999
-    for k_step in range(3):
+    n_h = int(getattr(engine, "nstep_horizon", 6))
+    for k_step in range(n_h):
         # Interleave Slot 10 (reward=+10.0) and Slot 11 (reward=-5.0) simultaneously!
-        for sid, rew_s, fv_base in ((10, 10.0, 0.10 * (k_step + 1)), (11, -5.0, 0.80 + 0.05 * k_step)):
+        for sid, rew_s, fv_base in ((10, 10.0, 0.10 * (k_step + 1)), (11, -5.0, 0.50 + 0.05 * k_step)):
             ns_fov = np.full((FOVEA_H, FOVEA_W, FOVEA_C), fv_base, dtype=np.float32)
             engine.record_transition_and_maybe_train({
                 "slot_id": sid,
@@ -559,15 +560,16 @@ def _gpu_isolated_stage5_and_6_worker(tmp_dir: str, out_q: mp.Queue) -> None:
                     "cand_feats32": res_off["cand_feats32"],
                 },
             })
-    assert len(engine.replay) == 2, f"Expected exactly 2 committed 3-step transitions (1 per slot), got {len(engine.replay)}"
+    assert len(engine.replay) == 2, f"Expected exactly 2 committed {n_h}-step transitions (1 per slot), got {len(engine.replay)}"
     tr_s10 = engine.replay[0]
     tr_s11 = engine.replay[1]
-    exp_ret10 = 10.0 * (1.0 + 0.96 + 0.96 * 0.96)
-    exp_ret11 = -5.0 * (1.0 + 0.96 + 0.96 * 0.96)
+    geom_sum = sum(0.96 ** k for k in range(n_h))
+    exp_ret10 = 10.0 * geom_sum
+    exp_ret11 = -5.0 * geom_sum
     assert abs(float(tr_s10["nstep_return"]) - exp_ret10) < 1e-4 and abs(float(tr_s11["nstep_return"]) - exp_ret11) < 1e-4
     assert abs(float(tr_s10["rssm_rew_target"]) - 10.0) < 1e-4, f"RSSM reward target scale mismatch: {tr_s10['rssm_rew_target']}"
     assert abs(float(tr_s10["next_state_1step"]["fovea_patch"][0, 0, 0]) - 0.10) < 1e-5
-    assert abs(float(tr_s10["next_state_nstep"]["fovea_patch"][0, 0, 0]) - 0.30) < 1e-5
+    assert abs(float(tr_s10["next_state_nstep"]["fovea_patch"][0, 0, 0]) - (0.10 * n_h)) < 1e-5
 
     # Verify delayed `record_transition` NEVER overwrites live step-t `prev_cand_feat32`!
     req_s20 = dict(base_req)
@@ -1471,6 +1473,13 @@ def run_full_self_verification() -> bool:
         assert o_car in (-1, CAND_IDX_OBJECTIVE_ADVANCE, CAND_IDX_FLANK_DETOUR) and b_car <= b_tr * 0.55, (
             f"Carrier exploration pulled BlitzCore carrier away from goal: boost={b_car}, opt={o_car}"
         )
+        # v2.4.2 High-entropy gate: an already near-uniform random policy (`ent_ema >= 0.82`) must suppress boost!
+        exp_sched_hi = AdaptiveExplorationScheduler3D(seed=123, period_episodes=5)
+        exp_sched_hi.set_external_boost(0.65)
+        for _ in range(40):
+            exp_sched_hi.record_choice(0, 0.88)
+        b_hi, o_hi = exp_sched_hi.step(trainable=True, episode_id=1, exposed_threat=False, stagnation_level=0.0, dt=0.1)
+        assert b_hi <= 0.05 and o_hi == -1, f"High-entropy policy should suppress exploration boost, got boost={b_hi}, opt={o_hi}"
         # Sharp Q-values where baseline `explore_boost=0.0` collapses to argmax must sample non-top1 under boost!
         q_sharp = np.array([2.20, 1.45, 1.35, 1.50, 0.20, 1.40, 1.30, -0.50], dtype=np.float32)
         pi_base = np.exp((q_sharp - np.max(q_sharp)) / 0.30)

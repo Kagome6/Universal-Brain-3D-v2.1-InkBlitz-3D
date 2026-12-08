@@ -345,7 +345,7 @@ def _crossover_and_mutate_slot_genes(
         ("lr_scale", 0.35, 2.20),
         ("curiosity_fog_gain", 0.40, 2.40),
         ("stn_stealth_gain", 0.45, 2.30),
-        ("policy_temp", 0.18, 0.70),
+        ("policy_temp", 0.16, 0.42),
         ("survival_veto_threshold", 0.28, 0.58),
         ("frac_memory_alpha", 0.24, 0.84),
     ):
@@ -1233,6 +1233,8 @@ class LocalCpuBrainAgentDriver:
         self.cached_pose = np.zeros(CONT_POSE_DIM, dtype=np.float32)
         self.cached_verb = VERB_APPROACH_HOVER
         self.cached_chosen_idx = 0
+        self._last_commit_cand = -1
+        self._commit_hold_sec = 0.0
         self.cached_speed_mod = 0.85
         self.cached_q = 0.5
         self.cached_surv = 0.85
@@ -1338,6 +1340,8 @@ class LocalCpuBrainAgentDriver:
             self.last_ignition = 0.0
             self.last_self_surprise = 0.0
             self._last_alive_pos_xz = None
+            self._last_commit_cand = -1
+            self._commit_hold_sec = 0.0
             self.mod_hist.clear()
         if obs.get("respawn_flag", False):
             self.respawn_seq += 1
@@ -1379,6 +1383,14 @@ class LocalCpuBrainAgentDriver:
             )
         self._last_alive_pos_xz = np.asarray(sp_out["believed_self_pos"][[0, 2]], dtype=np.float32).copy()
         self._last_alive_pos_y = float(sp_out["believed_self_pos"][1])
+        self.hippo.field_map.update_tactile_bumper(
+            sp_out["believed_self_pos"],
+            obs["self_vel"],
+            self.cached_pose,
+            int(self.cached_verb),
+            dt,
+            is_respawning=(float(prop[PROPRIO_IDX_TRANSIT_RESPAWN]) >= 0.90),
+        )
 
         rid_gwt: Optional[int] = None
         want_cog = want_cog_pre or respawn_ev
@@ -1543,14 +1555,20 @@ class LocalCpuBrainAgentDriver:
                 self.mod_hist.append(extract_5module_activity_vec(gwt_out, sp_out["mec_grid_code"], prop, mc24))
             eff_cog_dt = dt * float(max(1, int(step_ctx.get("cog_stride", 4))))
             _, exp_threat_now = evaluate_gwt_safety_shield_state(prop, self.cfg)
+            carrying_now = is_carrying_primary_objective(prop)
+            if exp_threat_now or respawn_ev:
+                self._commit_hold_sec = 0.0
+                if respawn_ev:
+                    self._last_commit_cand = -1
             exp_boost, exp_opt_idx = self.explore_sched.step(
                 trainable=self.trainable,
                 episode_id=int(obs["episode_id"]),
                 exposed_threat=exp_threat_now,
                 stagnation_level=self.homeostasis.stagnation_level,
                 dt=eff_cog_dt,
-                carrying_objective=is_carrying_primary_objective(prop),
+                carrying_objective=carrying_now,
             )
+            c_hyst_bon = (0.24 if carrying_now else 0.14) if self._commit_hold_sec > 0.0 else 0.0
             mip_info: Dict[str, Any] = {}
             q_star, pi, phi_bits, fr_step, ent_norm, veto_act = compute_gene_modulated_mip_and_fr(
                 gwt_out["q_values"], gwt_out["survival_probs"], gwt_out["pred_adv_probs"],
@@ -1567,6 +1585,8 @@ class LocalCpuBrainAgentDriver:
                 compute_causal_mip=self.enable_mip_telemetry,
                 explore_boost=exp_boost,
                 explore_option_idx=exp_opt_idx,
+                prev_chosen_idx=self._last_commit_cand,
+                action_commit_bonus=c_hyst_bon,
             )
             self.prev_pi = pi.copy()
             self.latest_veto = bool(veto_act)
@@ -1592,6 +1612,8 @@ class LocalCpuBrainAgentDriver:
             }
             if self.trainable:
                 beta_t = compute_beta_teacher(self.cfg.policy_mode, self.transitions_sent, self.cfg.anneal_transitions)
+            elif self.cfg.policy_mode == "scaffold":
+                beta_t = 1.0
             elif self.cfg.policy_mode == "dagger":
                 beta_t = 0.35 * compute_beta_teacher("dagger", self.cog_steps_done // 2, self.cfg.anneal_transitions)
             else:
@@ -1608,7 +1630,14 @@ class LocalCpuBrainAgentDriver:
                     rng_seed_val=rng_seed,
                     explore_boost=exp_boost,
                     exposed_threat=exp_threat_now,
+                    ent_norm=ent_norm,
+                    carrying_objective=carrying_now,
                 )
+            if c_idx != self._last_commit_cand:
+                self._last_commit_cand = int(c_idx)
+                self._commit_hold_sec = 0.60 if carrying_now else 0.42
+            else:
+                self._commit_hold_sec = max(0.0, self._commit_hold_sec - eff_cog_dt)
             self.explore_sched.record_choice(c_idx, ent_norm)
 
             if c_idx != int(gwt_out.get("prov_chosen_idx", -1)):
@@ -2861,6 +2890,7 @@ def run_arena_pbt_coordinator(
     best_champ_score = -1e9
     stagnant_gens = 0
     next_gen_plateau_boost = 0.0
+    last_pop_mean_ent = 0.50
 
     try:
         gpu_proc.start()
@@ -2931,17 +2961,30 @@ def run_arena_pbt_coordinator(
             for sg in slot_genes:
                 sg["scaffold_prior_scale"] = gen_scaf_scale
 
-            # v2.4.1 Adaptive & Periodic Exploration Boost (continual-learning warm-restart + periodic ripple + plateau pulse)
-            resume_boost = 0.55 if (resumed_from and g == 1) else (0.25 if (resumed_from and g == 2) else 0.0)
-            periodic_gen_boost = 0.35 if (g > 2 and (g % 4) == 0) else 0.0
+            # v2.4.2 Entropy-Gated Adaptive & Periodic Exploration Boost:
+            # Never pile extra exploration noise onto an already high-entropy/under-converged population (`last_pop_mean_ent >= 0.72`)!
+            ent_allow = float(np.clip((0.76 - last_pop_mean_ent) / 0.18, 0.0, 1.0))
+            resume_boost = (0.45 if (resumed_from and g == 1) else (0.20 if (resumed_from and g == 2) else 0.0)) * ent_allow
+            periodic_gen_boost = (0.35 if (g > 2 and (g % 4) == 0) else 0.0) * ent_allow
             gen_explore_boost = float(np.clip(max(resume_boost, next_gen_plateau_boost, periodic_gen_boost), 0.0, 1.0))
             next_gen_plateau_boost = 0.0
 
             opp_meta_for_slot: Dict[int, Tuple[str, float, Optional[LeagueSnapshotEntry], int]] = {}
+            # In 4-slot self-play, assign 1 rotating slot per generation against an honest 1st-person goal-directed
+            # sparring anchor (`scaffold`) so the population never settles into a slow high-entropy equilibrium!
+            sparring_slot = ((g - 1) % pop_n) if (matchmaking == "self_play" and pop_n >= 4) else -1
             for i in range(pop_n):
                 opp_shadow_slot = pop_n + i
-                use_hof = (matchmaking == "self_play") and (len(league.snapshots) > 0) and (rng.random() < 0.40 or pop_n == 1)
-                if use_hof:
+                use_sparring_anchor = (i == sparring_slot)
+                use_hof = (not use_sparring_anchor) and (matchmaking == "self_play") and (len(league.snapshots) > 0) and (rng.random() < 0.40 or pop_n == 1)
+                if use_sparring_anchor:
+                    anchor_ref = league.snapshots[-1] if league.snapshots else None
+                    if anchor_ref is not None:
+                        _gpu_ctrl("set_slot_state", {"slot_id": opp_shadow_slot, "state": anchor_ref.weights_state, "genes": anchor_ref.genes})
+                    opp_meta_for_slot[i] = ("sparring", max(1240.0, float(slot_elos[i]) + 15.0), None, -1)
+                    opp_bid = opp_shadow_slot
+                    opp_lbl = "sparring_anchor"
+                elif use_hof:
                     hof_entry = league.sample_pfsp_opponent(slot_elos[i])
                     assert hof_entry is not None
                     _gpu_ctrl("set_slot_state", {"slot_id": opp_shadow_slot, "state": hof_entry.weights_state, "genes": hof_entry.genes})
@@ -2956,7 +2999,9 @@ def run_arena_pbt_coordinator(
                     opp_bid = opp_shadow_slot
                     opp_lbl = f"peer_slot_{peer_idx}"
 
-                opp_pol = "dagger" if (g == 1 and not resumed_from and gen_policy == "dagger") else "pure_neural"
+                opp_pol = "scaffold" if use_sparring_anchor else (
+                    "dagger" if (g == 1 and not resumed_from and gen_policy == "dagger") else "pure_neural"
+                )
                 gen_cmd_queues[i].put({
                     "cmd": "run_gen",
                     "gen_idx": g,
@@ -3130,13 +3175,14 @@ def run_arena_pbt_coordinator(
 
             champ_sc_now = float(gen_results.get(champ_slot, {}).get("mean_score", 0.0))
             pop_mean_ent = float(np.mean([float(gen_results.get(i, {}).get("mean_entropy", 0.50)) for i in range(pop_n)]))
+            last_pop_mean_ent = float(pop_mean_ent)
             if champ_sc_now > best_champ_score + 0.45:
                 best_champ_score = champ_sc_now
                 stagnant_gens = 0
             else:
                 stagnant_gens += 1
-            if stagnant_gens >= 2 or pop_mean_ent < 0.22:
-                next_gen_plateau_boost = 0.65
+            if pop_mean_ent < 0.22 or (stagnant_gens >= 2 and pop_mean_ent < 0.60):
+                next_gen_plateau_boost = 0.55
                 stagnant_gens = 0
 
             gen_rec = {

@@ -138,6 +138,7 @@ class ActionStagnationHomeostasis3D:
         frac_vel_mag = float(np.linalg.norm(self._pos_frac_diff.step(pxz, dt_c)))
 
         in_refuge = is_in_stealth_or_cover_refuge(proprio)
+        carrying = is_carrying_primary_objective(proprio)
         tank = get_resource_tank_level(proprio)
         if ema_disp >= 1.55 or frac_vel_mag >= 1.45 or step_extrinsic_reward > 0.015:
             self.regen_exempt_steps = 0
@@ -151,10 +152,18 @@ class ActionStagnationHomeostasis3D:
 
         self._hab_bank.decay_step(dt_c)
         c_i = int(np.clip(chosen_idx, 0, NUM_CANDIDATES - 1))
+        carrier_push_moving = (
+            carrying
+            and c_i in (CAND_IDX_OBJECTIVE_ADVANCE, CAND_IDX_FLANK_DETOUR)
+            and (move_delta >= 0.12 or ema_disp >= 0.85)
+        )
         if step_extrinsic_reward > 0.015:
             # Fast poles clear immediately on extrinsic reward while ultra-slow pole retains mild diversity memory
             self._hab_bank.poles[:2, c_i] *= 0.20
             self._hab_bank.poles[2:, c_i] *= 0.55
+        elif carrier_push_moving:
+            # Protect BlitzCore carriers rounding Stage-3 pocket walls from habituation penalties on M0/M3!
+            self._hab_bank.poles[:, c_i] *= 0.85
         elif (ema_disp >= 1.35 or frac_vel_mag >= 1.30) and move_delta >= 0.18:
             # Purposeful multi-scale spatial traversal across already-painted turf is NOT lock-in!
             self._hab_bank.poles[:, c_i] *= 0.85
@@ -178,11 +187,13 @@ class ActionStagnationHomeostasis3D:
 
         r_int = 0.0
         if move_delta > 0.22:
-            r_int += 0.035 / math.sqrt(vc)
+            # While carrying BlitzCore, scale down off-goal visit novelty so goal-advance rewards clearly dominate!
+            nov_scale = 0.25 if carrying else 1.0
+            r_int += nov_scale * (0.035 / math.sqrt(vc))
             if math.isfinite(world_surprise):
-                r_int += 0.015 * math.tanh(max(0.0, float(world_surprise)))
+                r_int += nov_scale * 0.015 * math.tanh(max(0.0, float(world_surprise)))
             if math.isfinite(self_surprise):
-                r_int += 0.008 * math.tanh(max(0.0, float(self_surprise)))
+                r_int += nov_scale * 0.008 * math.tanh(max(0.0, float(self_surprise)))
         if self.stagnation_level > 0.45 and step_extrinsic_reward <= 0.005 and not legit_regen:
             r_int -= 0.035 * self.stagnation_level
         return float(np.clip(r_int, -0.06, 0.06))
@@ -226,6 +237,7 @@ class AdaptiveExplorationScheduler3D:
         self._active_option_idx: int = -1
         self._option_hold_sec: float = 0.0
         self._option_seq: int = 0
+        self._ep_elapsed_sec: float = 0.0
         self.last_boost: float = 0.0
 
     def set_external_boost(self, boost: float) -> None:
@@ -265,8 +277,12 @@ class AdaptiveExplorationScheduler3D:
             return 0.0, -1
 
         if int(episode_id) != self._last_ep_id:
+            if self._last_ep_id >= 0 and self.external_boost > 0.0:
+                # Automatically decay warm-restart/continual external boost across episodes so it never stays permanently high!
+                self.external_boost = 0.0 if self.external_boost < 0.10 else float(self.external_boost * 0.60)
             self._last_ep_id = int(episode_id)
             self.episodes_seen += 1
+            self._ep_elapsed_sec = 0.0
             self._cand_counts.fill(0)
             self._active_option_idx = -1
             self._option_hold_sec = 0.0
@@ -276,19 +292,26 @@ class AdaptiveExplorationScheduler3D:
                 phase = 2.0 * math.pi * float(self.episodes_seen % self.period_episodes) / float(self.period_episodes)
                 self.ep_periodic_boost = 0.14 * 0.5 * (1.0 - math.cos(phase))
 
-        low_ent_boost = float(np.clip((0.26 - self.ent_ema) / 0.18, 0.0, 1.0)) * 0.45
+        self._ep_elapsed_sec += max(0.01, float(dt))
+        # Entropy gate (`v2.4.2`): full exploration pulse when `ent_ema <= 0.60`, smoothly suppressing
+        # to `0.0` when the policy is already flat/near-uniform (`ent_ema >= 0.78`)!
+        ent_need = float(np.clip((0.78 - self.ent_ema) / 0.18, 0.0, 1.0))
+        low_ent_boost = float(np.clip((0.28 - self.ent_ema) / 0.18, 0.0, 1.0)) * 0.45
         stag_boost = float(np.clip((float(stagnation_level) - 0.30) / 0.50, 0.0, 1.0)) * 0.35
-        raw_boost = float(np.clip(max(self.external_boost, self.ep_periodic_boost) + 0.65 * low_ent_boost + 0.50 * stag_boost, 0.0, 1.0))
+        base_pulse = max(self.external_boost, self.ep_periodic_boost) * ent_need
+        raw_boost = float(np.clip(base_pulse + 0.65 * low_ent_boost + 0.55 * stag_boost, 0.0, 1.0))
         if carrying_objective:
             # Keep BlitzCore carriers focused on reaching the goal pedestal (explore direct vs flank push only!)
-            raw_boost *= 0.50
+            raw_boost *= 0.40
         self.last_boost = raw_boost
 
         # Never distort active gunfights or emergency evasion under exposed threat!
         if exposed_threat:
             return 0.0, -1
 
-        active_pool = self.CARRIER_EXPLORE_POOL if carrying_objective else self.TACTICAL_EXPLORE_POOL
+        # During carrying OR opening kickoff (< 4.0s), restrict exploration options to forward objective/flank pushes (M0/M3)!
+        kickoff_focus = (self._ep_elapsed_sec < 4.0) and (float(stagnation_level) < 0.35)
+        active_pool = self.CARRIER_EXPLORE_POOL if (carrying_objective or kickoff_focus) else self.TACTICAL_EXPLORE_POOL
         if raw_boost >= 0.32:
             if self._option_hold_sec <= 0.0 or self._active_option_idx not in active_pool:
                 self._option_seq += 1
@@ -313,12 +336,15 @@ def select_policy_candidate(
     rng_seed_val: int,
     explore_boost: float = 0.0,
     exposed_threat: bool = False,
+    ent_norm: float = 0.5,
+    carrying_objective: bool = False,
 ) -> int:
     """
-    Top-K Masked Boltzmann action selection preventing deterministic `argmax` lock-in:
-      - During training (`trainable=True`): samples from top-4 plausible candidates (`pi >= 0.06`),
-        and when non-combat `explore_boost > 0` relaxes both K (`4 -> 6`) and the top-1 ratio cutoff
-        so sharp continually-trained Q-values still sample alternative routes/tactics!
+    Top-K Masked Boltzmann action selection preventing both deterministic `argmax` lock-in AND
+    12Hz near-uniform random thrashing (`v2.4.2`):
+      - During training (`trainable=True`): normally samples from top-4 plausible candidates, relaxes
+        to top-6 only during genuine low-entropy `explore_boost >= 0.30`, and narrows to top-2/top-3
+        when carrying the primary objective or when policy entropy is already high (`ent_norm >= 0.72`).
       - During inference (`trainable=False`): greedy when decisive, soft tie-break when top candidates tie.
     """
     q = np.asarray(q_star, dtype=np.float32).reshape(NUM_CANDIDATES)
@@ -334,9 +360,18 @@ def select_policy_candidate(
         return top1 if u < p1 else top2
 
     eb = 0.0 if exposed_threat else float(np.clip(explore_boost, 0.0, 1.0))
-    top_k = min(6 if eb >= 0.30 else 4, NUM_CANDIDATES)
-    min_floor = 0.025 if eb >= 0.30 else 0.06
-    rel_ratio = max(0.04, 0.20 - 0.15 * eb)
+    if carrying_objective and (not exposed_threat):
+        top_k = 3 if eb >= 0.30 else 2
+        min_floor = 0.08
+        rel_ratio = max(0.18, 0.32 - 0.12 * eb)
+    elif float(ent_norm) >= 0.72 and eb < 0.25:
+        top_k = 3
+        min_floor = 0.08
+        rel_ratio = 0.26
+    else:
+        top_k = min(6 if eb >= 0.30 else 4, NUM_CANDIDATES)
+        min_floor = 0.025 if eb >= 0.30 else 0.06
+        rel_ratio = max(0.04, 0.20 - 0.15 * eb)
     keep = np.zeros(NUM_CANDIDATES, dtype=np.float32)
     thresh = max(min_floor, rel_ratio * float(pi[top1]))
     for rank_i in range(top_k):
@@ -611,6 +646,8 @@ def compute_gene_modulated_mip_and_fr(
     compute_causal_mip: bool = True,
     explore_boost: float = 0.0,
     explore_option_idx: int = -1,
+    prev_chosen_idx: int = -1,
+    action_commit_bonus: float = 0.0,
 ) -> Tuple[np.ndarray, np.ndarray, float, float, float, bool]:
     """
     Compute Gene-Modulated Effective Utility `mip_q_star[8]`, Boltzmann Policy `policy_probs[8]`,
@@ -726,13 +763,31 @@ def compute_gene_modulated_mip_and_fr(
         if int(verbs[opt_i]) != VERB_IDLE_OBSERVE and float(surv[opt_i]) >= veto_thresh:
             q_star[opt_i] += 0.26 * eb
 
-    temp = max(0.12, float(cfg.policy_temp))
+    # Short-horizon Action Commitment Hysteresis (`v2.4.2`):
+    # Prevents 12Hz near-tied candidate thrashing (which cancels forward motion & blurs N-step credit assignment),
+    # while instantly disengaging on exposed threat, spatial stagnation, survival veto, or habituation!
+    p_ci = int(prev_chosen_idx)
+    c_bon = float(np.clip(action_commit_bonus, 0.0, 0.35))
+    if (
+        c_bon > 0.0
+        and 0 <= p_ci < NUM_CANDIDATES
+        and (not exposed_threat)
+        and stag < 0.35
+        and int(verbs[p_ci]) != VERB_IDLE_OBSERVE
+        and float(surv[p_ci]) >= veto_thresh
+        and (hab is None or float(hab[p_ci]) < 0.45)
+    ):
+        q_star[p_ci] += c_bon
+
+    temp = float(np.clip(float(cfg.policy_temp), 0.12, 0.38))
     if (not exposed_threat) and math.isfinite(self_surprise):
-        eff_temp = temp * (1.0 + 0.22 * float(np.clip(self_surprise - 0.12, 0.0, 1.0)))
+        eff_temp = temp * (1.0 + 0.18 * float(np.clip(self_surprise - 0.12, 0.0, 1.0)))
     else:
         eff_temp = temp
+    if is_carrying_primary_objective(prop) and (not exposed_threat):
+        eff_temp = max(0.12, eff_temp * 0.74)
     if eb > 0.0:
-        eff_temp = eff_temp * (1.0 + 0.85 * eb)
+        eff_temp = eff_temp * (1.0 + 0.65 * eb)
     logits = (q_star - float(np.max(q_star))) / eff_temp
     exp_l = np.exp(np.clip(logits, -20.0, 0.0))
     pi = (exp_l / max(1e-8, float(np.sum(exp_l)))).astype(np.float32)
@@ -969,6 +1024,8 @@ def run_conscious_gwt_3d_process(
     mod_hist: deque = deque(maxlen=48)
     last_mod_ep = -1
     last_veto_act = False
+    last_chosen_idx = -1
+    commit_hold_sec = 0.0
     homeostasis = ActionStagnationHomeostasis3D(
         cfg.world_min, cfg.world_max, frac_alpha=float(getattr(cfg, "frac_memory_alpha", 0.52))
     )
@@ -1067,6 +1124,11 @@ def run_conscious_gwt_3d_process(
                 mod_hist.clear()
                 last_mod_ep = ep_id
                 last_veto_act = False
+                last_chosen_idx = -1
+                commit_hold_sec = 0.0
+            if respawn_ev:
+                last_chosen_idx = -1
+                commit_hold_sec = 0.0
             mod_hist.append(extract_5module_activity_vec(gwt_out, sp_rec["mec_grid_code"], proprio, mc24))
 
             strat_cur_m = 1.0
@@ -1120,14 +1182,18 @@ def run_conscious_gwt_3d_process(
                         eff_topdown_mode = int(st_out["peace_goal_mode_override"])
 
             _, exp_threat_now = evaluate_gwt_safety_shield_state(proprio, cfg)
+            carrying_now = is_carrying_primary_objective(proprio)
+            if exp_threat_now:
+                commit_hold_sec = 0.0
             exp_boost, exp_opt_idx = explore_sched.step(
                 trainable=bool(learn_on),
                 episode_id=ep_id,
                 exposed_threat=exp_threat_now,
                 stagnation_level=homeostasis.stagnation_level,
                 dt=dt,
-                carrying_objective=is_carrying_primary_objective(proprio),
+                carrying_objective=carrying_now,
             )
+            c_hyst_bon = (0.24 if carrying_now else 0.14) if commit_hold_sec > 0.0 else 0.0
             mip_info: Dict[str, Any] = {}
             q_star, pi, phi_bits, fr_step, ent_norm, veto_act = compute_gene_modulated_mip_and_fr(
                 gwt_out["q_values"],
@@ -1151,6 +1217,8 @@ def run_conscious_gwt_3d_process(
                 mip_info_out=mip_info,
                 explore_boost=exp_boost,
                 explore_option_idx=exp_opt_idx,
+                prev_chosen_idx=last_chosen_idx,
+                action_commit_bonus=c_hyst_bon,
             )
             prev_pi = pi.copy()
             last_veto_act = bool(veto_act)
@@ -1173,7 +1241,14 @@ def run_conscious_gwt_3d_process(
                     rng_seed_val=tick_now + ep_id * 97,
                     explore_boost=exp_boost,
                     exposed_threat=exp_threat_now,
+                    ent_norm=ent_norm,
+                    carrying_objective=carrying_now,
                 )
+            if chosen_idx != last_chosen_idx:
+                last_chosen_idx = int(chosen_idx)
+                commit_hold_sec = 0.60 if carrying_now else 0.42
+            else:
+                commit_hold_sec = max(0.0, commit_hold_sec - dt)
             explore_sched.record_choice(chosen_idx, ent_norm)
 
             # Immediate step-t efference-copy synchronization whenever Veto / Boltzmann / DAgger chose a non-provisional action!

@@ -113,6 +113,8 @@ class MultiLayerCognitiveFieldMap3D:
         self._committed_flank_ticks: int = 0
         self._map_step_counter: int = 0
         self._route_cache: Dict[Tuple[Any, ...], Tuple[int, Optional[np.ndarray], float, float]] = {}
+        self._last_goal_route_hyst: Optional[Tuple[int, int, np.ndarray, float, int]] = None
+        self._bumper_stall_sec: float = 0.0
         self._zz_grid, self._xx_grid = np.indices((self.grid_n, self.grid_n), dtype=np.float32)
         self._col_world_x = (float(self.wmin[0]) + (np.arange(self.grid_n, dtype=np.float32) + 0.5) * self.cell_w)
         self._last_ego_rel_y: float = 0.0
@@ -233,9 +235,13 @@ class MultiLayerCognitiveFieldMap3D:
         self._committed_frontier_ticks = 0
         self._committed_flank_side = 0
         self._committed_flank_ticks = 0
+        self._last_goal_route_hyst = None
+        self._bumper_stall_sec = 0.0
         self._map_step_counter = 0
         self._last_ego_rel_y = 0.0
         self._route_cache.clear()
+        self._last_goal_route_hyst: Optional[Tuple[int, int, np.ndarray, float, int]] = None
+        self._bumper_stall_sec = 0.0
 
     def set_strategic_lane_weights(
         self,
@@ -373,6 +379,8 @@ class MultiLayerCognitiveFieldMap3D:
         self._committed_frontier_ticks = 0
         self._committed_flank_side = 0
         self._committed_flank_ticks = 0
+        self._last_goal_route_hyst = None
+        self._bumper_stall_sec = 0.0
         self._route_cache.clear()
         sp_rel_y = self._to_rel_y(float(spawn_pos[1]) if len(spawn_pos) > 1 else 0.0)
         self._last_ego_rel_y = sp_rel_y
@@ -490,12 +498,11 @@ class MultiLayerCognitiveFieldMap3D:
         for ndz, ndx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
             jz, jx = ego_iz + ndz, ego_ix + ndx
             if 0 <= jz < self.grid_n and 0 <= jx < self.grid_n:
-                jl, is_new = self._alloc_or_match_surface_layer(jz, jx, ego_rel_y)
-                if is_new or int(self.occ_layers[jl, jz, jx]) == self.UNKNOWN:
-                    self.occ_layers[jl, jz, jx] = self.FREE
-                    self.elev_layers[jl, jz, jx] = ego_rel_y
-                self.visit_layers[jl, jz, jx] = max(float(self.visit_layers[jl, jz, jx]), 0.88)
-                self.dwell_layers[jl, jz, jx] = min(2.5, float(self.dwell_layers[jl, jz, jx]) + 0.24 * float(dt))
+                jl = self.resolve_layer_for_height(jz, jx, ego_rel_y)
+                # Never overwrite UNKNOWN adjacent cells to FREE (avoids punching holes through thin Stage-3 walls!)
+                if int(self.occ_layers[jl, jz, jx]) == self.FREE:
+                    self.visit_layers[jl, jz, jx] = max(float(self.visit_layers[jl, jz, jx]), 0.88)
+                    self.dwell_layers[jl, jz, jx] = min(2.5, float(self.dwell_layers[jl, jz, jx]) + 0.24 * float(dt))
 
         surf_posture = float(proprio[PROPRIO_IDX_SURFACE_POSTURE]) if proprio.shape[0] > PROPRIO_IDX_SURFACE_POSTURE else 0.45
         if surf_posture >= 0.62:
@@ -866,6 +873,35 @@ class MultiLayerCognitiveFieldMap3D:
                 sd = max(1e-4, direct_d)
             return (step_v / max(1e-4, sd)).astype(np.float32), norm_cached, True, wp_y_cached
 
+        def _apply_route_hysteresis(cand_dir: np.ndarray, cand_nr: float, cand_wpy: float) -> Tuple[np.ndarray, float, bool, float]:
+            """Prevent 180-deg A* route oscillation on symmetric outer slopes / hook walls when two routes tie."""
+            hyst = getattr(self, "_last_goal_route_hyst", None)
+            out_d = np.asarray(cand_dir, dtype=np.float32)
+            out_nr = float(cand_nr)
+            if (
+                hyst is not None
+                and hyst[0] == gz
+                and hyst[1] == gx
+                and (self._map_step_counter - hyst[4]) <= 24
+                and direct_d > 3.2
+            ):
+                prev_d = hyst[2]
+                prev_nr = hyst[3]
+                if float(np.dot(out_d, prev_d)) < -0.35 and out_nr >= (prev_nr - 0.045):
+                    # Verify previous forward corridor is still wall-free before holding direction
+                    probe_xz = start_xz + prev_d * 1.45
+                    in_bounds = (
+                        float(self.wmin[0]) + 0.6 <= float(probe_xz[0]) <= float(self.wmax[0]) - 0.6
+                        and float(self.wmin[2]) + 0.6 <= float(probe_xz[1]) <= float(self.wmax[2]) - 0.6
+                    )
+                    if in_bounds and self.has_clear_line_of_fire(
+                        start_xz, probe_xz, target_clearance_m=0.25, start_y=float(start_xyz[1])
+                    ):
+                        self._last_goal_route_hyst = (gz, gx, prev_d.copy(), prev_nr, self._map_step_counter)
+                        return prev_d.copy(), out_nr, True, float(cand_wpy)
+            self._last_goal_route_hyst = (gz, gx, out_d.copy(), out_nr, self._map_step_counter)
+            return out_d, out_nr, True, float(cand_wpy)
+
         if _NATIVE_LIB is not None and hasattr(_NATIVE_LIB, "ub3d_astar_tactical_step_mls") and self.occ_layers.flags["C_CONTIGUOUS"]:
             out_dir = np.zeros(2, dtype=np.float32)
             out_wp = np.zeros(2, dtype=np.float32)
@@ -899,7 +935,7 @@ class MultiLayerCognitiveFieldMap3D:
                 wpy_val = float(out_wpy.value)
                 self._route_cache[ckey] = (self._map_step_counter, out_wp.copy() if out_has_wp.value else None, nr_val, wpy_val)
                 self.last_nav_wp_y = wpy_val
-                return out_dir, nr_val, True, wpy_val
+                return _apply_route_hysteresis(out_dir, nr_val, wpy_val)
 
         # Pure-Python Reference 3D Directed Multi-Level A* (100% parity with C++ `ub3d_astar_tactical_step_mls`)
         n = self.grid_n
@@ -1073,7 +1109,75 @@ class MultiLayerCognitiveFieldMap3D:
         norm_route = float(np.clip(route_len_m / max_diag, 0.0, 1.0))
         self._route_cache[ckey] = (self._map_step_counter, wp_xz, norm_route, wp_world_y)
         self.last_nav_wp_y = wp_world_y
-        return (step_v / max(1e-4, sd)).astype(np.float32), norm_route, True, wp_world_y
+        return _apply_route_hysteresis((step_v / max(1e-4, sd)).astype(np.float32), norm_route, wp_world_y)
+
+    def update_tactile_bumper(
+        self,
+        believed_pos: np.ndarray,
+        true_vel: np.ndarray,
+        cmd_target_pose: Optional[np.ndarray],
+        cmd_verb: int,
+        dt: float,
+        is_respawning: bool = False,
+    ) -> bool:
+        """
+        1st-person proprioceptive tactile wall bumper (`v2.4.2`):
+        When the agent actively commands locomotion (`cmd_verb != IDLE`) toward a target >= 0.70m away,
+        yet physical forward velocity along the commanded direction stays `< 0.30 m/s` for >= 0.45s
+        (e.g., walking into an unseen wall while staring sideways at an enemy), mark the blocked cell
+        immediately ahead as `WALL` so A* reroutes cleanly around the obstacle!
+        """
+        if is_respawning or cmd_target_pose is None or int(cmd_verb) == VERB_IDLE_OBSERVE:
+            self._bumper_stall_sec = 0.0
+            return False
+        tp = np.asarray(cmd_target_pose, dtype=np.float32).ravel()
+        if tp.size < 3 or (not np.all(np.isfinite(tp[:3]))):
+            self._bumper_stall_sec = 0.0
+            return False
+        mid = 0.5 * (self.wmin + self.wmax)
+        half = 0.5 * self.span
+        cmd_x = float(mid[0] + tp[0] * half[0])
+        cmd_z = float(mid[2] + tp[2] * half[2])
+        ego_x = float(believed_pos[0])
+        ego_z = float(believed_pos[2])
+        dx = cmd_x - ego_x
+        dz = cmd_z - ego_z
+        dist = math.hypot(dx, dz)
+        if dist < 0.70:
+            self._bumper_stall_sec = 0.0
+            return False
+        ux, uz = dx / dist, dz / dist
+        proj_v = float(true_vel[0]) * ux + float(true_vel[2]) * uz
+        dt_c = float(np.clip(dt, 1.0 / 240.0, 0.25))
+        if proj_v < 0.30:
+            self._bumper_stall_sec += dt_c
+        else:
+            self._bumper_stall_sec = max(0.0, self._bumper_stall_sec - 2.0 * dt_c)
+            return False
+
+        if self._bumper_stall_sec < 0.45:
+            return False
+
+        self._bumper_stall_sec = 0.0
+        ego_rel_y = self._to_rel_y(float(believed_pos[1]))
+        ego_iz, ego_ix = self.world_to_cell(ego_x, ego_z)
+        marked = False
+        for probe_m in (0.85, 1.25):
+            px = float(np.clip(ego_x + ux * probe_m, float(self.wmin[0]) + 0.1, float(self.wmax[0]) - 0.1))
+            pz = float(np.clip(ego_z + uz * probe_m, float(self.wmin[2]) + 0.1, float(self.wmax[2]) - 0.1))
+            iz, ix = self.world_to_cell(px, pz)
+            if (iz, ix) == (ego_iz, ego_ix):
+                continue
+            wl, _ = self._alloc_or_match_surface_layer(iz, ix, ego_rel_y)
+            self.wall_layers[wl, iz, ix] = max(float(self.wall_layers[wl, iz, ix]), 2.8)
+            self.occ_layers[wl, iz, ix] = self.WALL
+            self.elev_layers[wl, iz, ix] = ego_rel_y
+            marked = True
+            break
+        if marked:
+            self._route_cache.clear()
+            self._last_goal_route_hyst = None
+        return marked
 
     def find_tactical_next_step(
         self,
@@ -3217,6 +3321,16 @@ def run_spatial_timing_3d_process(
             proprio = project_pomdp_proprio(
                 w_rec["proprio"], sp_out["believed_self_pos"], cfg.world_min, cfg.world_max, cfg
             )
+            gwt_intent, _ = intent_bus.read_channel(CH_CONSCIOUS_GWT)
+            if gwt_intent is not None and int(gwt_intent["based_on_episode_id"]) == int(w_rec["episode_id"]):
+                hippo.field_map.update_tactile_bumper(
+                    sp_out["believed_self_pos"],
+                    w_rec["self_vel"],
+                    gwt_intent["target_pose"],
+                    int(gwt_intent["motor_verb"]),
+                    dt,
+                    is_respawning=(float(proprio[PROPRIO_IDX_TRANSIT_RESPAWN]) >= 0.90),
+                )
             mc24 = compute_universal_memory_compass(
                 sp_out["believed_self_pos"],
                 sp_out["believed_entities"],

@@ -327,18 +327,28 @@ class WholeBrainNeuralEngineWrapper:
         self.models["d3qn_target"].eval()
 
         trunk_params: List[Any] = []
+        d3qn_adv_params: List[Any] = []
         protolang_params: List[Any] = []
         for k, m in self.models.items():
             if k in ("d3qn_target", "depth_net"):
                 continue
             if k == "protolang":
                 protolang_params.extend(list(m.parameters()))
+            elif k == "d3qn":
+                for pn, p in m.named_parameters():
+                    if ("adv_head" in pn) or ("cand_enc" in pn):
+                        d3qn_adv_params.append(p)
+                    else:
+                        trunk_params.append(p)
             else:
                 trunk_params.extend(list(m.parameters()))
         self.base_lr = 2.8e-4 * float(np.clip(cfg.lr_scale, 0.30, 2.50))
-        opt_groups = [{"params": trunk_params, "lr": self.base_lr, "lr_mult": 1.0}]
+        opt_groups = [{"params": trunk_params, "lr": self.base_lr, "lr_mult": 1.0, "weight_decay": 1e-4}]
+        if d3qn_adv_params:
+            # Protect TT-D3QN candidate-advantage head from vanishing under weight decay & multi-loss gradient dilution
+            opt_groups.append({"params": d3qn_adv_params, "lr": self.base_lr * 1.8, "lr_mult": 1.8, "weight_decay": 1e-5})
         if protolang_params:
-            opt_groups.append({"params": protolang_params, "lr": self.base_lr * 2.5, "lr_mult": 2.5})
+            opt_groups.append({"params": protolang_params, "lr": self.base_lr * 2.5, "lr_mult": 2.5, "weight_decay": 1e-4})
         self.optimizer = torch.optim.AdamW(opt_groups, lr=self.base_lr, weight_decay=1e-4)
         self.depth_optimizer = torch.optim.AdamW(self.models["depth_net"].parameters(), lr=6.0e-4, weight_decay=1e-5)
 
@@ -348,6 +358,7 @@ class WholeBrainNeuralEngineWrapper:
         self._world_span_np = np.maximum(1.0, self._world_max_np - self._world_min_np)
         self._world_max_diag = float(math.hypot(float(self._world_span_np[0]), float(self._world_span_np[2])))
         self.max_replay = 4096
+        self.nstep_horizon = 6
         self._nstep_queues: Dict[int, deque] = {}
         self._slot_chunk4_win: Dict[int, deque] = {}
         self._long_horizon_queues: Dict[int, deque] = {}
@@ -876,10 +887,10 @@ class WholeBrainNeuralEngineWrapper:
                 if allow_broca and ("lang_cand_bias" in req):
                     broca_bias = np.asarray(req["lang_cand_bias"], dtype=np.float32).reshape(NUM_CANDIDATES) * float(self.cfg.broca_prior_gain)
                 qf_i = (
-                    0.78 * q_np[i]
-                    + 0.62 * rew_np[i]
-                    + 0.42 * (adv_np[i] - 0.5)
-                    + 0.20 * proto_bias
+                    0.84 * q_np[i]
+                    + 0.45 * rew_np[i]
+                    + 0.30 * (adv_np[i] - 0.5)
+                    + 0.18 * proto_bias
                     + broca_bias
                 ).astype(np.float32)
                 q_fused_list.append(qf_i)
@@ -1336,7 +1347,7 @@ class WholeBrainNeuralEngineWrapper:
         """
         if not q:
             return
-        items = list(q)[:3]
+        items = list(q)[: max(1, int(self.nstep_horizon))]
         committed_tr = dict(q.popleft())
         ep0 = int(committed_tr["episode_id"])
 
@@ -1360,9 +1371,10 @@ class WholeBrainNeuralEngineWrapper:
                 r_k = 0.0
             g_ret += gam * r_k
             gam *= 0.96
-            wk = horizon_w[k] if k < len(horizon_w) else 0.10
-            rssm_w_acc += wk * r_k
-            rssm_w_sum += wk
+            if k < len(horizon_w):
+                wk = horizon_w[k]
+                rssm_w_acc += wk * r_k
+                rssm_w_sum += wk
             ns_k = item.get("next_state_1step", item.get("next_state"))
             if ns_k is not None:
                 last_valid_ns = ns_k
@@ -1450,7 +1462,7 @@ class WholeBrainNeuralEngineWrapper:
             raw_rew - 0.8 * max(0.0, float(tr_clean.get("next_hazard", 0.0)) - float(tr_clean.get("hazard", 0.0))),
         )
 
-        # Per-slot 3-step rolling window (zero duplicate insertion, full terminal/respawn flush!)
+        # Per-slot 6-step rolling window (~0.75-1.0s credit assignment; zero duplicate insertion, full terminal/respawn flush!)
         q = self._nstep_queues.setdefault(slot_id, deque())
         if q and int(q[-1]["episode_id"]) != int(tr_clean["episode_id"]):
             while q:
@@ -1461,7 +1473,7 @@ class WholeBrainNeuralEngineWrapper:
         if is_terminal_or_respawn:
             while q:
                 self._commit_nstep_front(slot_id, q, force_terminal_boundary=False)
-        elif len(q) >= 3:
+        elif len(q) >= max(1, int(self.nstep_horizon)):
             self._commit_nstep_front(slot_id, q, force_terminal_boundary=False)
 
         if bool(tr_clean.get("done", False)) and "episode_score" in tr_clean:
@@ -2384,10 +2396,26 @@ class WholeBrainNeuralEngineWrapper:
             return 0.0
 
         total_loss.backward()
-        all_params = [p for k, m in self.models.items() if k not in ("d3qn_target", "depth_net") for p in m.parameters() if p.requires_grad]
-        grad_norm = torch.nn.utils.clip_grad_norm_(all_params, 1.5)
-        grad_norm_val = float(grad_norm.item()) if hasattr(grad_norm, "item") else float(grad_norm)
-        if not math.isfinite(grad_norm_val):
+        # Decoupled functional-group gradient clipping (`v2.4.2`):
+        # Prevents RSSM/Strategic/Visual/Language auxiliary gradients from crushing TT-D3QN's `adv_head` & `cand_enc`!
+        grp_value = [p for p in self.models["d3qn"].parameters() if p.requires_grad]
+        grp_world = [
+            p for k in ("rssm", "strat_tf", "gwt", "self_model")
+            if k in self.models
+            for p in self.models[k].parameters() if p.requires_grad
+        ]
+        grp_percep = [
+            p for k, m in self.models.items()
+            if k not in ("d3qn", "d3qn_target", "depth_net", "rssm", "strat_tf", "gwt", "self_model")
+            for p in m.parameters() if p.requires_grad
+        ]
+        all_params = grp_value + grp_world + grp_percep
+        gn_vals = []
+        for grp_p, cap in ((grp_value, 1.5), (grp_world, 1.8), (grp_percep, 1.5)):
+            if grp_p:
+                gn = torch.nn.utils.clip_grad_norm_(grp_p, cap)
+                gn_vals.append(float(gn.item()) if hasattr(gn, "item") else float(gn))
+        if any(not math.isfinite(v) for v in gn_vals):
             self._emergency_rollback_to_anchor()
             return 0.0
 
@@ -2469,7 +2497,9 @@ class WholeBrainNeuralEngineWrapper:
             with self.torch.no_grad():
                 for k, m in self.models.items():
                     if k not in ("d3qn_target", "depth_net"):
-                        for p in m.parameters():
+                        for pn, p in m.named_parameters():
+                            if k == "d3qn" and (("adv_head" in pn) or ("cand_enc" in pn)):
+                                continue
                             if p.ndim >= 2 and p.grad is not None:
                                 p.data.mul_(0.9995)
                 for p, pt in zip(self.models["d3qn"].parameters(), self.models["d3qn_target"].parameters()):
