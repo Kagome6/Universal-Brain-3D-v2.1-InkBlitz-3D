@@ -213,6 +213,39 @@ LANE_SPOKEN_JA: Dict[int, str] = {
     LANE_RIGHT_WING: "右の高台ルート",
     LANE_DUAL_WINGS: "左右の両翼ルート",
 }
+STAGE_LANE_SPOKEN_JA: Dict[int, Dict[int, str]] = {
+    1: dict(LANE_SPOKEN_JA),
+    2: {
+        LANE_BALANCED: "ステージ全域",
+        LANE_LEFT_WING: "左のフランク回廊",
+        LANE_CENTER_AXIS: "中央の遮蔽壁周辺",
+        LANE_RIGHT_WING: "右のフランク回廊",
+        LANE_DUAL_WINGS: "左右のツイン回廊",
+    },
+    3: {
+        LANE_BALANCED: "ステージ全域",
+        LANE_LEFT_WING: "左の外周スロープ",
+        LANE_CENTER_AXIS: "中央広場とポケット口",
+        LANE_RIGHT_WING: "右の外周スロープ",
+        LANE_DUAL_WINGS: "左右の外周スロープ",
+    },
+}
+STAGE_TERRAIN_GUIDES_JA: Dict[int, str] = {
+    1: "Stage 1 標準シタデル (24m×32m): 中央の開放広場、左右の高台ルート、中央上空のスカイブリッジ。",
+    2: "Stage 2 遮蔽ツインフランク (24m×32m): 中央のツイン遮蔽壁で視界が分断され、左右のフランク回廊からの裏取りが重要。",
+    3: "Stage 3 ポケット＆接地スロープ (36m×54m): 縦長の中央広場（遮蔽ブロック群）、南北の湾曲ポケットと狭い入口、左右の接地外周スロープ（スカイブリッジ無し）。",
+}
+
+
+def get_lane_spoken_ja(lane_code: int, stage_id: int = 1) -> str:
+    tbl = STAGE_LANE_SPOKEN_JA.get(int(stage_id), LANE_SPOKEN_JA)
+    return tbl.get(int(lane_code), LANE_SPOKEN_JA.get(int(lane_code), "ステージ全域"))
+
+
+def get_stage_terrain_guide_ja(stage_id: int = 1) -> str:
+    return STAGE_TERRAIN_GUIDES_JA.get(int(stage_id), STAGE_TERRAIN_GUIDES_JA[1])
+
+
 NAME_TO_LANE: Dict[str, int] = {v: k for k, v in LANE_NAMES.items()}
 
 GENTLE_NAVIGATOR_SYSTEM_PROMPT = (
@@ -388,10 +421,13 @@ def _cosine_sim8(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.clip(float(np.dot(va, vb)) / (na * nb), -1.0, 1.0))
 
 
-def _lane_from_x(x_canon: float) -> int:
-    if x_canon < -3.6:
+def _lane_from_x(x_canon: float, stage_id: int = 1) -> int:
+    # Stage-width-proportional threshold: 0.15 * span_x -> ±3.6m on Stage 1/2 (24m), ±5.4m on Stage 3 (36m)
+    span_x = 36.0 if int(stage_id) == 3 else 24.0
+    thresh = 0.15 * span_x
+    if x_canon < -thresh:
         return LANE_LEFT_WING
-    if x_canon > 3.6:
+    if x_canon > thresh:
         return LANE_RIGHT_WING
     return LANE_CENTER_AXIS
 
@@ -930,6 +966,7 @@ class MatchFlightRecorder:
         self.death_lanes: Dict[str, int] = {"LEFT_WING": 0, "CENTER_AXIS": 0, "RIGHT_WING": 0}
         self.lane_ticks: Dict[str, int] = {"LEFT_WING": 0, "CENTER_AXIS": 0, "RIGHT_WING": 0}
         self.last_alive_pos_xz = np.zeros(2, dtype=np.float32)
+        self.last_alive_pos_y = 0.0
         self.last_sample_tick = -9999
         self.last_speech_logged = ""
         self.peak_friendly_turf = 0.0
@@ -941,6 +978,16 @@ class MatchFlightRecorder:
         self.enemy_carrier_ticks = 0
         self.friendly_carrier_ticks = 0
         self.total_samples = 0
+        # v2.5 World-Model & Behavioral Diagnostics for Gemma 4 Post-Match Reflection
+        self.world_surp_sum = 0.0
+        self.world_surp_peak = 0.0
+        self.vis_surp_sum = 0.0
+        self.pred_opp_sum = 0.0
+        self.carrier_vz_sum = 0.0
+        self.carrier_vz_n = 0
+        self.wall_bumps_count = 0
+        self.stagnation_samples = 0
+        self.diag_step_count = 0
 
     @staticmethod
     def estimate_instant_advantage01(
@@ -974,8 +1021,16 @@ class MatchFlightRecorder:
         active_regime: int = REGIME_OPENING_CONTEST,
         regime_switched: bool = False,
         inner_speech: str = "",
+        pos_y: float = 0.0,
+        world_surprise: float = 0.0,
+        vis_pred_surprise: float = 0.0,
+        pred_opp_presence: float = 0.0,
+        carrier_vz: float = 0.0,
+        wall_bumped: bool = False,
+        stagnation_level: float = 0.0,
     ) -> None:
         px, pz = float(pos_xz[0]), float(pos_xz[1])
+        py = float(pos_y)
         obj_p = float(proprio[PROPRIO_IDX_OBJ_PROGRESS]) if proprio.shape[0] > PROPRIO_IDX_OBJ_PROGRESS else 0.50
         carrying = is_carrying_primary_objective(proprio)
         hp = float(np.clip(1.0 - (float(proprio[PROPRIO_IDX_HAZARD]) if proprio.shape[0] > PROPRIO_IDX_HAZARD else 0.0), 0.0, 1.0))
@@ -985,14 +1040,31 @@ class MatchFlightRecorder:
         self.peak_obj_progress = max(self.peak_obj_progress, obj_p)
         self.min_obj_progress = min(self.min_obj_progress, obj_p)
 
+        self.diag_step_count += 1
+        ws_v = float(max(0.0, world_surprise)) if math.isfinite(float(world_surprise)) else 0.0
+        vs_v = float(max(0.0, vis_pred_surprise)) if math.isfinite(float(vis_pred_surprise)) else 0.0
+        op_v = float(np.clip(pred_opp_presence, 0.0, 1.0)) if math.isfinite(float(pred_opp_presence)) else 0.0
+        self.world_surp_sum += ws_v
+        self.world_surp_peak = max(self.world_surp_peak, ws_v)
+        self.vis_surp_sum += vs_v
+        self.pred_opp_sum += op_v
+        if carrying and math.isfinite(float(carrier_vz)):
+            self.carrier_vz_sum += float(carrier_vz)
+            self.carrier_vz_n += 1
+        if wall_bumped:
+            self.wall_bumps_count += 1
+        if float(stagnation_level) >= 0.45:
+            self.stagnation_samples += 1
+
         if respawn_ev:
             self.respawns_count += 1
-            d_lane = LANE_NAMES[_lane_from_x(float(self.last_alive_pos_xz[0]))]
+            d_lane = LANE_NAMES[_lane_from_x(float(self.last_alive_pos_xz[0]), self.stage_id)]
             self.death_lanes[d_lane] = self.death_lanes.get(d_lane, 0) + 1
             self._push_cog_event(tick, "RESPAWN_DEATH", f"被撃破({d_lane})→復帰再編", obj_p, friendly_turf, inner_speech)
         else:
             self.last_alive_pos_xz[0] = px
             self.last_alive_pos_xz[1] = pz
+            self.last_alive_pos_y = py
 
         if veto_active:
             self.vetoes_count += 1
@@ -1010,7 +1082,7 @@ class MatchFlightRecorder:
         if (tick - self.last_sample_tick) >= self.sample_stride_ticks or respawn_ev:
             self.last_sample_tick = int(tick)
             self.total_samples += 1
-            l_name = LANE_NAMES[_lane_from_x(px)]
+            l_name = LANE_NAMES[_lane_from_x(px, self.stage_id)]
             self.lane_ticks[l_name] = self.lane_ticks.get(l_name, 0) + 1
             if carrying:
                 self.friendly_carrier_ticks += 1
@@ -1149,6 +1221,19 @@ class MatchFlightRecorder:
             float(np.clip(tp_info["swing_delta"], -1.0, 1.0)),
         ]
 
+        n_diag = max(1, int(self.diag_step_count))
+        diag_v25 = {
+            "mean_world_surprise": round(float(self.world_surp_sum / n_diag), 3),
+            "peak_world_surprise": round(float(self.world_surp_peak), 3),
+            "mean_vis_surprise": round(float(self.vis_surp_sum / n_diag), 3),
+            "mean_pred_opp_presence": round(float(self.pred_opp_sum / n_diag), 3),
+            "carrier_advance_mean": round(float(self.carrier_vz_sum / max(1, self.carrier_vz_n)), 3) if self.carrier_vz_n > 0 else 0.0,
+            "carrier_steps": int(self.carrier_vz_n),
+            "wall_bumps_count": int(self.wall_bumps_count),
+            "stagnation_ratio": round(float(self.stagnation_samples / n_diag), 3),
+        }
+        tp_info["diag_v25"] = diag_v25
+
         return {
             "stage_id": self.stage_id,
             "episode_id": self.episode_id,
@@ -1164,6 +1249,7 @@ class MatchFlightRecorder:
             "death_lanes": dict(self.death_lanes),
             "lane_share": {k: round(float(v) / float(total_lane_t), 2) for k, v in self.lane_ticks.items()},
             "turning_point": tp_info,
+            "diag_v25": diag_v25,
             "inner_speech_events": list(self.inner_speech_events[-10:]),
             "feature_vec8": vec8,
             "cause_tag": cause_tag,
@@ -1186,7 +1272,7 @@ def synthesize_statistical_counter_doctrine(ep_rec: Dict[str, Any]) -> Tuple[Str
     left_d = int(d_lanes.get("LEFT_WING", 0))
     right_d = int(d_lanes.get("RIGHT_WING", 0))
     safer_wing = LANE_LEFT_WING if left_d <= right_d else LANE_RIGHT_WING
-    safer_wing_ja = "左の高台ルート" if safer_wing == LANE_LEFT_WING else "右の高台ルート"
+    safer_wing_ja = get_lane_spoken_ja(safer_wing, stage_id)
 
     if cause == "CENTRAL_OVEREXTEND_WIPE":
         name = f"Counter_CentralWipe_Via_{LANE_NAMES[safer_wing]}"
@@ -1236,7 +1322,7 @@ def synthesize_statistical_counter_doctrine(ep_rec: Dict[str, Any]) -> Tuple[Str
     else:
         dom_lane_str = str(tp.get("dominant_lane", "BALANCED"))
         win_lane = NAME_TO_LANE.get(dom_lane_str, LANE_BALANCED)
-        win_lane_ja = LANE_SPOKEN_JA.get(win_lane, "中央ルート")
+        win_lane_ja = get_lane_spoken_ja(win_lane, stage_id)
         name = f"Reinforce_{cause}_{LANE_NAMES[win_lane]}"
         comm = (
             f"さっきの試合は{win_lane_ja}から綺麗に塗りの主導権を握って勝てましたね。"
@@ -1267,9 +1353,12 @@ def build_gemma_strategy_prompt(
     validated_refs: List[StrategicDoctrine],
     deprecated_refs: List[StrategicDoctrine],
 ) -> str:
+    stage_id = int(ep_rec.get("stage_id", 1))
     tp = ep_rec.get("turning_point") or {}
+    diag25 = ep_rec.get("diag_v25") or tp.get("diag_v25") or {}
     lines = [
-        f"【試合結果】Stage={ep_rec.get('stage_id', 1)} Outcome={ep_rec.get('outcome')} "
+        f"【ステージ地形】{get_stage_terrain_guide_ja(stage_id)}",
+        f"【試合結果】Stage={stage_id} Outcome={ep_rec.get('outcome')} "
         f"最終コア進行={float(ep_rec.get('final_obj_progress', 0.5))*100:.1f}% "
         f"最大味方塗={float(ep_rec.get('friendly_turf_peak', 0.0))*100:.1f}% "
         f"被撃破={ep_rec.get('respawns', 0)} (死因レーン={ep_rec.get('death_lanes')}) "
@@ -1277,6 +1366,15 @@ def build_gemma_strategy_prompt(
         f"【勝敗分岐点(Turning Point)】T{tp.get('start_tick', 0)}〜T{tp.get('end_tick', 0)}: "
         f"{tp.get('winner_vs_loser_diff', 'N/A')} (優位度変化={tp.get('swing_delta', 0.0):+.2f})",
     ]
+    if isinstance(diag25, dict) and diag25:
+        lines.append(
+            f"【世界モデル・行動診断(v2.5)】WM驚愕={float(diag25.get('mean_world_surprise', 0.0)):.2f}"
+            f"(最大{float(diag25.get('peak_world_surprise', 0.0)):.2f}) "
+            f"視覚予測誤差={float(diag25.get('mean_vis_surprise', 0.0)):.2f} "
+            f"敵出現先読み={float(diag25.get('mean_pred_opp_presence', 0.0)):.2f} "
+            f"ホコ搬送前進={float(diag25.get('carrier_advance_mean', 0.0)):+.2f}m/s(所持{int(diag25.get('carrier_steps', 0))}回) "
+            f"壁衝突={int(diag25.get('wall_bumps_count', 0))}回 停滞率={float(diag25.get('stagnation_ratio', 0.0))*100:.0f}%"
+        )
     evs = ep_rec.get("inner_speech_events") or []
     if evs:
         ev_strs = [f"T{e['tick']}[{e['type']}]{e['speech']}" for e in evs[-6:] if e.get("speech")]
@@ -1291,7 +1389,7 @@ def build_gemma_strategy_prompt(
             f"{d.hypothesis_name}:{d.summary_ja[:45]}" for d in deprecated_refs[:2]
         ))
     lines.append(
-        "【指示】局所戦術(目の前の撃ち合い操作)ではなく、試合全体と局面別(開幕/優勢固め/危機防衛/劣勢打開)の『大局戦略』改善案と、"
+        "【指示】上記ステージの実際の地形に即し（存在しない地形名は使わないこと）、局所操作ではなく試合全体と局面別(開幕/優勢固め/危機防衛/劣勢打開)の『大局戦略』改善案と、"
         "知的で優しい女の子の戦術ナビゲーター口調（〜ですね、〜しましょうね、〜してみますね 等、英字定数や記号を含めない自然な話し言葉）での"
         "2文以内(85文字以内)の振り返り実況(commentary_ja)を指定JSONスキーマのみで出力せよ。"
         "倍率パラメータは [0.78〜1.35]、lead_caution_delta は [-0.03〜+0.05] の範囲とすること。"
@@ -1321,7 +1419,7 @@ def synthesize_human_coaching_fallback(user_text: str, stage_id: int = 1) -> Tup
     obj_m = 1.30 if want_push else (0.92 if want_caut else 1.08)
     caut_d = +0.04 if want_caut else (-0.01 if want_push else 0.01)
     stl_m = 1.24 if want_caut else 1.08
-    lane_ja = LANE_SPOKEN_JA.get(open_lane, "ステージ全域")
+    lane_ja = get_lane_spoken_ja(open_lane, stage_id)
     posture_ja = "塗りと安全重視で丁寧に" if (want_paint or want_caut) else ("コア前進を積極意識して" if want_push else "バランス良く")
     reply = f"アドバイスありがとうございます。ここからは{lane_ja}を軸に、{posture_ja}立ち回ってみますね。"
 
@@ -1512,8 +1610,8 @@ class AsyncStrategyFeedbackWorker:
 
             coach_prompt = (
                 f"【人間コーチからのリアルタイム戦略提案】「{user_text}」\n"
-                f"【対象ステージ】Stage={int(stage_id)}\n"
-                "【指示】人間の提案意図を汲み取り、安全な大局戦略パラメータ(opening_lane, opening_curiosity_mult, "
+                f"【対象ステージ地形】{get_stage_terrain_guide_ja(stage_id)}\n"
+                "【指示】上記ステージの実際の地形に即し、人間の提案意図を汲み取って安全な大局戦略パラメータ(opening_lane, opening_curiosity_mult, "
                 "opening_objective_mult, lead_caution_delta, comeback_lane, comeback_objective_mult)へ変換せよ。"
                 "そして `commentary_ja` には、知的で落ち着いた優しい女の子のナビゲーターとして、"
                 "提案への感謝と『ここからどう立ち回りを変えるか』を2文以内(80文字以内・英字記号なしの自然な話し言葉)で返答せよ。"
@@ -1855,6 +1953,12 @@ class RuntimeStrategyController:
         stagnation_level: float = 0.0,
         inner_speech: str = "",
         field_map: Optional[Any] = None,
+        pos_y: float = 0.0,
+        world_surprise: float = 0.0,
+        vis_pred_surprise: float = 0.0,
+        pred_opp_presence: float = 0.0,
+        carrier_vz: float = 0.0,
+        wall_bumped: bool = False,
     ) -> Dict[str, Any]:
         eff_stage = int(stage_id) if int(stage_id) > 0 else 1
 
@@ -1888,7 +1992,7 @@ class RuntimeStrategyController:
                 self._emitted_opening_brief = True
                 o_on, _, o_chosen = (self.analyst.ollama.probe_available_models(timeout_s=0.45, force=True) if self.analyst is not None else (False, [], ""))
                 stats0 = self.db.get_stats_summary()
-                lane_open_ja = LANE_SPOKEN_JA.get(self.effective_lane_code, "ステージ全域")
+                lane_open_ja = get_lane_spoken_ja(self.effective_lane_code, eff_stage)
                 open_tts = f"観戦を開始しますね。まずは{lane_open_ja}から足場を塗り広げて、丁寧に主導権を握りましょうね。"
                 emit_gemma_broadcast_stat({
                     "evt_kind": "opening",
@@ -1945,7 +2049,8 @@ class RuntimeStrategyController:
         if respawn_ev:
             dead_x = float(self.recorder.last_alive_pos_xz[0])
             dead_z = float(self.recorder.last_alive_pos_xz[1])
-            dead_lane = _lane_from_x(dead_x)
+            dead_y = float(getattr(self.recorder, "last_alive_pos_y", 0.0))
+            dead_lane = _lane_from_x(dead_x, self.current_stage_id)
             self.ep_lane_deaths[dead_lane] = self.ep_lane_deaths.get(dead_lane, 0) + 1
             self.active_regime = self.classify_board_regime(tick, obj_p, enemy_carrier_vis, carrying_self)
             self._recompute_effective_posture(int(tick))
@@ -1953,7 +2058,10 @@ class RuntimeStrategyController:
             rerouted_now = True
             if field_map is not None:
                 if hasattr(field_map, "register_strategic_hazard_scar"):
-                    field_map.register_strategic_hazard_scar(dead_x, dead_z)
+                    try:
+                        field_map.register_strategic_hazard_scar(dead_x, dead_z, dead_y=dead_y)
+                    except TypeError:
+                        field_map.register_strategic_hazard_scar(dead_x, dead_z)
                 if hasattr(field_map, "set_strategic_lane_weights"):
                     field_map.set_strategic_lane_weights(*self.effective_lane_weights, clear_commitment=True)
 
@@ -1989,7 +2097,7 @@ class RuntimeStrategyController:
             if posture_changed and (int(tick) - self._last_voice_milestone_tick) >= 720:
                 self._last_announced_posture = new_posture
                 self._last_voice_milestone_tick = int(tick)
-                lane_ja = LANE_SPOKEN_JA.get(self.effective_lane_code, "ステージ全域")
+                lane_ja = get_lane_spoken_ja(self.effective_lane_code, self.current_stage_id)
                 if respawn_ev:
                     milestone_tts = f"正面は警戒されているので、復帰後は{lane_ja}から丁寧に立て直しますね。"
                 elif self.active_regime == REGIME_DEFENSE_CRISIS:
@@ -2042,6 +2150,13 @@ class RuntimeStrategyController:
             active_regime=self.active_regime,
             regime_switched=regime_switched,
             inner_speech=inner_speech,
+            pos_y=float(pos_y),
+            world_surprise=float(world_surprise),
+            vis_pred_surprise=float(vis_pred_surprise),
+            pred_opp_presence=float(pred_opp_presence),
+            carrier_vz=float(carrier_vz),
+            wall_bumped=bool(wall_bumped),
+            stagnation_level=float(stagnation_level),
         )
 
         if ep_done:
@@ -2053,6 +2168,8 @@ class RuntimeStrategyController:
 
         return {
             "doctrine_id": int(self.active_doctrine.doctrine_id),
+            "doctrine_source": str(self.active_doctrine.source),
+            "doctrine_status": str(self.active_doctrine.status),
             "hypothesis_name": self.active_doctrine.hypothesis_name,
             "regime_id": int(self.active_regime),
             "regime_name": REGIME_NAMES.get(self.active_regime, "OPENING_CONTEST"),
@@ -2288,7 +2405,55 @@ def run_strategy_engine_self_test() -> bool:
             strategic_objective_mult=1.35,
         )
         assert float(q_p2[0] - q_p1[0]) > 0.05, "Peace-time strategic objective gain failed to modulate M0!"
-        print("[PASS] Check 4: Hippocampal Wing/Scar Steering & MIP Peace-vs-Combat Tactical Autonomy Gate (`max|ΔQ_combat| == 0.0`) verified.")
+
+        # Check 4b: Stage 3 Relative Lane/Terrain, 3D Scar `dead_y`, World-Model Diagnostics & Plan-B Gentle Spectate Reflection!
+        assert _lane_from_x(4.2, stage_id=1) == LANE_RIGHT_WING
+        assert _lane_from_x(4.2, stage_id=3) == LANE_CENTER_AXIS, "Stage 3 (36m wide) must keep x=4.2 in CENTER_AXIS!"
+        assert _lane_from_x(6.0, stage_id=3) == LANE_RIGHT_WING
+        assert "外周スロープ" in get_lane_spoken_ja(LANE_LEFT_WING, stage_id=3)
+        assert "スカイブリッジ" not in get_lane_spoken_ja(LANE_LEFT_WING, stage_id=3)
+        from vygotsky_rosetta_2v2 import classify_canonical_arena_zone
+        assert classify_canonical_arena_zone(np.array([4.0, 0.0], dtype=np.float32), stage_id=1) == 3
+        assert classify_canonical_arena_zone(np.array([4.0, 0.0], dtype=np.float32), stage_id=3) == 2
+
+        # Verify Plan-B gentle reflection in `pure_neural` (`scaffold_prior_scale=0.0`) Spectate mode
+        cfg_pure = Brain3DConfig(policy_mode="pure_neural", scaffold_prior_scale=0.0, enable_strategy_kb=True)
+        q_pb_c1, _, _, _, _, _ = compute_gene_modulated_mip_and_fr(
+            q_dummy, surv_dummy, adv_dummy, gwt_dummy, poses_dummy, verbs_dummy, prop_combat, mc_dummy, None, cfg_pure,
+            strategic_objective_mult=1.35, strategic_soft_gain=0.35,
+        )
+        q_pb_c2, _, _, _, _, _ = compute_gene_modulated_mip_and_fr(
+            q_dummy, surv_dummy, adv_dummy, gwt_dummy, poses_dummy, verbs_dummy, prop_combat, mc_dummy, None, cfg_pure,
+            strategic_objective_mult=0.80, strategic_soft_gain=0.35,
+        )
+        assert float(np.max(np.abs(q_pb_c1 - q_pb_c2))) == 0.0, "Plan-B soft gain must NEVER leak into active combat!"
+        q_pb_p1, _, _, _, _, _ = compute_gene_modulated_mip_and_fr(
+            q_dummy, surv_dummy, adv_dummy, gwt_dummy, poses_dummy, verbs_dummy, prop_peace, mc_dummy, None, cfg_pure,
+            strategic_objective_mult=1.00, strategic_soft_gain=0.35,
+        )
+        q_pb_p2, _, _, _, _, _ = compute_gene_modulated_mip_and_fr(
+            q_dummy, surv_dummy, adv_dummy, gwt_dummy, poses_dummy, verbs_dummy, prop_peace, mc_dummy, None, cfg_pure,
+            strategic_objective_mult=1.35, strategic_soft_gain=0.35,
+        )
+        delta_pb = float(q_pb_p2[0] - q_pb_p1[0])
+        assert 0.01 < delta_pb < 0.08, f"Expected gentle Plan-B peace nudge in (0.01, 0.08), got {delta_pb}"
+
+        # Verify Stage 3 World-Model & v2.5 diagnostic prompt generation
+        s3_rec = {
+            "stage_id": 3, "outcome": "LOSS_TIME", "final_obj_progress": 0.41,
+            "friendly_turf_peak": 0.35, "respawns": 2, "death_lanes": {"CENTER_AXIS": 2},
+            "vetoes": 1, "cause_tag": "PASSIVE_TURF_STALL",
+            "turning_point": {"start_tick": 120, "end_tick": 300, "swing_delta": -0.20, "winner_vs_loser_diff": "テスト"},
+            "diag_v25": {
+                "mean_world_surprise": 0.45, "peak_world_surprise": 1.20,
+                "mean_vis_surprise": 0.14, "mean_pred_opp_presence": 0.32,
+                "carrier_advance_mean": 1.85, "carrier_steps": 18,
+                "wall_bumps_count": 4, "stagnation_ratio": 0.22,
+            },
+        }
+        p_s3 = build_gemma_strategy_prompt(s3_rec, [], [])
+        assert "ポケット＆接地スロープ" in p_s3 and "世界モデル・行動診断(v2.5)" in p_s3 and "壁衝突=4回" in p_s3
+        print(f"[PASS] Check 4: Hippocampal Wing/Scar Steering, Stage 3 Alignment, WM Prompt & Plan-B Gentle Spectate (`ΔQ_peace={delta_pb:+.4f}`, `ΔQ_combat=0.0`) verified.")
 
         # 5. Verify Sleep-vs-Ollama Mutual Exclusion Gate (`set_sleep_consolidation_active`)
         set_sleep_consolidation_active(db_file, True, max_hold_s=5.0)

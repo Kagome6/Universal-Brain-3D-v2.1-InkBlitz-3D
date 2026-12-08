@@ -642,6 +642,7 @@ def compute_gene_modulated_mip_and_fr(
     strategic_curiosity_mult: float = 1.0,
     strategic_objective_mult: float = 1.0,
     strategic_caution_delta: float = 0.0,
+    strategic_soft_gain: float = 0.0,
     mip_info_out: Optional[Dict[str, Any]] = None,
     compute_causal_mip: bool = True,
     explore_boost: float = 0.0,
@@ -684,6 +685,9 @@ def compute_gene_modulated_mip_and_fr(
     )
     flank_gain = float(np.clip(getattr(cfg, "stn_stealth_gain", 1.0), 0.70, 1.50))
     scaf_w = float(np.clip(getattr(cfg, "scaffold_prior_scale", 1.0), 0.0, 1.0))
+    s_soft = float(np.clip(strategic_soft_gain, 0.0, 0.50))
+    cur_delta = float(np.clip(strategic_curiosity_mult - 1.0, -0.25, 0.35))
+    obj_delta = float(np.clip(strategic_objective_mult - 1.0, -0.25, 0.40))
 
     for m in range(NUM_CANDIDATES):
         vb = int(verbs[m])
@@ -706,12 +710,20 @@ def compute_gene_modulated_mip_and_fr(
         # Gentle continuous intrinsic drive (`scaf_w` anneals hand-crafted L2 compass priors -> 0.0 in v2.3 Autonomous Mode;
         # `pred_adv` is already fused once into `q_values` inside `infer_conscious_gwt_batch`, avoiding double-counting!)
         if not exposed_threat:
-            q_star[m] += scaf_w * (
-                0.16 * curiosity_gain * max(0.0, dot_front)
-                + 0.18 * objective_gain * max(0.0, dot_obj)
-            )
-            if scaf_w > 0.0 and frontal_block and vb != VERB_IDLE_OBSERVE and dn > 0.05 and dot_thr < 0.30 and (m == CAND_IDX_FLANK_DETOUR or dot_obj > -0.15):
-                q_star[m] += scaf_w * 0.15 * flank_gain * (1.0 - max(0.0, dot_thr))
+            if scaf_w > 0.0:
+                q_star[m] += scaf_w * (
+                    0.16 * curiosity_gain * max(0.0, dot_front)
+                    + 0.18 * objective_gain * max(0.0, dot_obj)
+                )
+                if frontal_block and vb != VERB_IDLE_OBSERVE and dn > 0.05 and dot_thr < 0.30 and (m == CAND_IDX_FLANK_DETOUR or dot_obj > -0.15):
+                    q_star[m] += scaf_w * 0.15 * flank_gain * (1.0 - max(0.0, dot_thr))
+            elif s_soft > 0.0:
+                # Plan-B Pure-Neural Spectate gentle Gemma-4 / Human-Coach peace-time strategic nudge:
+                # Strictly zero-centered on delta from neutral (1.0), capped so trained neural Q remains primary!
+                q_star[m] += s_soft * (
+                    0.28 * cur_delta * max(0.0, dot_front)
+                    + 0.32 * obj_delta * max(0.0, dot_obj)
+                )
         elif is_escape_cand and shield_on:
             q_star[m] += 0.20 + scaf_w * (0.05 + 0.25 * max(0.0, -dot_thr) + 0.20 * max(0.0, dot_cov))
 
@@ -1134,6 +1146,7 @@ def run_conscious_gwt_3d_process(
             strat_cur_m = 1.0
             strat_obj_m = 1.0
             strat_caut_d = 0.0
+            strat_soft_g = 0.0
             strat_lane_code = 0
             strat_regime_id = 0
             eff_topdown_mode = int(gwt_out["topdown_goal_mode"])
@@ -1165,11 +1178,17 @@ def run_conscious_gwt_3d_process(
                     stagnation_level=float(homeostasis.stagnation_level),
                     inner_speech=mono_s,
                     field_map=None,
+                    pos_y=float(sp_rec["believed_self_pos"][1]),
+                    world_surprise=float(gwt_out.get("world_surprise", 0.0)),
+                    vis_pred_surprise=float(gwt_out.get("vis_pred_surprise", 0.0)),
+                    pred_opp_presence=float(gwt_out.get("pred_opp_presence", 0.0)),
+                    carrier_vz=float(w_rec["self_vel"][2]) if is_carrying_primary_objective(proprio) else 0.0,
                 )
+                human_ov_7p = bool(st_out.get("human_override", False))
                 is_autonomous_neural = (
                     str(getattr(cfg, "policy_mode", "pure_neural")) == "pure_neural"
                     and float(getattr(cfg, "scaffold_prior_scale", 1.0)) <= 0.05
-                    and not bool(st_out.get("human_override", False))
+                    and not human_ov_7p
                 )
                 strat_regime_id = int(st_out["regime_id"]) & 0xFF
                 if not is_autonomous_neural:
@@ -1177,7 +1196,18 @@ def run_conscious_gwt_3d_process(
                     strat_obj_m = float(st_out["objective_mult"])
                     strat_caut_d = float(st_out["caution_delta"])
                     strat_lane_code = int(st_out["lane_code"]) & 0xFF
-                    # Peace-time soft anchor ONLY in scaffolded/coached mode, never hijacking autonomous neural mode!
+                    if human_ov_7p and float(getattr(cfg, "scaffold_prior_scale", 1.0)) <= 0.05:
+                        strat_soft_g = 0.50
+                    if st_out["peace_goal_mode_override"] is not None and eff_topdown_mode == GOAL_MODE_BALANCED_EXPLORE:
+                        eff_topdown_mode = int(st_out["peace_goal_mode_override"])
+                elif (not bool(learn_on)) and bool(getattr(cfg, "enable_strategy_kb", False)):
+                    # Plan-B: Gentle Gemma-4 / Strategy-DB automatic reflection in pure-neural inference mode (0.35x damped!)
+                    g_blend = 0.35
+                    strat_cur_m = float(st_out["curiosity_mult"])
+                    strat_obj_m = float(st_out["objective_mult"])
+                    strat_caut_d = g_blend * float(st_out["caution_delta"])
+                    strat_soft_g = g_blend
+                    strat_lane_code = int(st_out["lane_code"]) & 0xFF
                     if st_out["peace_goal_mode_override"] is not None and eff_topdown_mode == GOAL_MODE_BALANCED_EXPLORE:
                         eff_topdown_mode = int(st_out["peace_goal_mode_override"])
 
@@ -1214,6 +1244,7 @@ def run_conscious_gwt_3d_process(
                 strategic_curiosity_mult=strat_cur_m,
                 strategic_objective_mult=strat_obj_m,
                 strategic_caution_delta=strat_caut_d,
+                strategic_soft_gain=strat_soft_g,
                 mip_info_out=mip_info,
                 explore_boost=exp_boost,
                 explore_option_idx=exp_opt_idx,

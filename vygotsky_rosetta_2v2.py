@@ -67,8 +67,12 @@ _REF_AXIS_LABELS_EN: Tuple[Tuple[str, ...], ...] = (
 )
 
 
-def classify_canonical_arena_zone(pos_xz: Optional[np.ndarray], team_sign: int = +1) -> int:
-    """Classify canonical team-frame position into 4 coarse zones: 0=RearBase, 1=LeftLane, 2=MidHub, 3=RightLane."""
+def classify_canonical_arena_zone(
+    pos_xz: Optional[np.ndarray],
+    team_sign: int = +1,
+    stage_id: int = 1,
+) -> int:
+    """Classify canonical team-frame position into 4 coarse zones (0=RearBase, 1=LeftLane, 2=MidHub, 3=RightLane) scaled by stage size."""
     if pos_xz is None:
         return 2
     arr = np.asarray(pos_xz, dtype=np.float32).ravel()
@@ -76,11 +80,15 @@ def classify_canonical_arena_zone(pos_xz: Optional[np.ndarray], team_sign: int =
         return 2
     cx = float(arr[0]) * (1.0 if int(team_sign) >= 0 else -1.0)
     cz = float(arr[1]) * (1.0 if int(team_sign) >= 0 else -1.0)
-    if cz < -5.5:
+    # Exact parity on Stage 1/2 (24x32m -> rear=-5.5m, wing=±3.2m), proportional scaling on Stage 3 (36x54m -> rear=-9.28m, wing=±4.8m)
+    is_s3 = int(stage_id) == 3
+    rear_z = -9.28 if is_s3 else -5.5
+    wing_x = 4.8 if is_s3 else 3.2
+    if cz < rear_z:
         return 0
-    if cx < -3.2:
+    if cx < -wing_x:
         return 1
-    if cx > 3.2:
+    if cx > wing_x:
         return 3
     return 2
 
@@ -138,6 +146,7 @@ class LiveRosettaStoneProbe:
         canonical_pos_xz: Optional[np.ndarray] = None,
         comm_kl_bits: float = 0.0,
         ally_comm_kl_bits: float = 0.0,
+        stage_id: int = 1,
     ) -> None:
         r_id = int(rsi[0]) % PROTOLANG_R_DIM
         s_id = int(rsi[1]) % PROTOLANG_S_DIM
@@ -145,7 +154,7 @@ class LiveRosettaStoneProbe:
         thr_c = int(np.clip(ego_ref_targets[0], 0, 3))
         tac_c = int(np.clip(ego_ref_targets[1], 0, 3))
         int_c = int(np.clip(ego_ref_targets[2], 0, 4))
-        zon_c = classify_canonical_arena_zone(canonical_pos_xz, team_sign=+1)
+        zon_c = classify_canonical_arena_zone(canonical_pos_xz, team_sign=+1, stage_id=stage_id)
         axes_vals = (thr_c, tac_c, int_c, zon_c)
         slot_vals = (r_id, s_id, i_id)
 

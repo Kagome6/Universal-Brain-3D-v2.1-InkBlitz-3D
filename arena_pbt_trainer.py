@@ -1598,8 +1598,11 @@ class LocalCpuBrainAgentDriver:
         self.last_slot_valence: Optional[np.ndarray] = None
         self.last_vis_pred_surprise: float = 0.0
         self.last_world_surprise: float = 0.0
+        self.last_pred_opp_presence: float = 0.0
         self.last_ignition: float = 0.0
         self.last_self_surprise: float = 0.0
+        self.is_spectate_mode: bool = False
+        self._last_wall_bumped_for_strat: bool = False
         self.cached_pose = np.zeros(CONT_POSE_DIM, dtype=np.float32)
         self.cached_verb = VERB_APPROACH_HOVER
         self.cached_chosen_idx = 0
@@ -1815,6 +1818,7 @@ class LocalCpuBrainAgentDriver:
         self._diag_phys_sec += float(max(0.0, dt))
         if bumped_wall:
             self._diag_wall_bumps += 1
+            self._last_wall_bumped_for_strat = True
 
         rid_gwt: Optional[int] = None
         want_cog = want_cog_pre or respawn_ev
@@ -1908,6 +1912,7 @@ class LocalCpuBrainAgentDriver:
         strat_cur_m = 1.0
         strat_obj_m = 1.0
         strat_caut_d = 0.0
+        strat_soft_g = 0.0
         strat_peace_mode: Optional[int] = None
         is_autonomous_neural = (
             str(getattr(self.cfg, "policy_mode", "pure_neural")) == "pure_neural"
@@ -1915,6 +1920,11 @@ class LocalCpuBrainAgentDriver:
         )
         if self.strategy_ctrl is not None and (gwt_out is not None or ep_done or respawn_ev):
             ign_v = float(gwt_out["ignition"]) if gwt_out is not None else 0.0
+            ws_v = float(gwt_out.get("world_surprise", self.last_world_surprise)) if gwt_out is not None else self.last_world_surprise
+            vs_v = float(gwt_out.get("vis_pred_surprise", self.last_vis_pred_surprise)) if gwt_out is not None else self.last_vis_pred_surprise
+            op_v = float(gwt_out.get("pred_opp_presence", self.last_pred_opp_presence)) if gwt_out is not None else self.last_pred_opp_presence
+            wall_b_flag = bool(self._last_wall_bumped_for_strat)
+            self._last_wall_bumped_for_strat = False
             synth_sp = ""
             if gwt_out is not None and (ign_v >= 0.50 or respawn_ev or self.latest_veto):
                 synth_sp = synthesize_joint_attention_phrase(obs, sp_out, int(self.cached_verb), goal_mode=int(self.last_goal_mode))
@@ -1937,14 +1947,36 @@ class LocalCpuBrainAgentDriver:
                 stagnation_level=float(self.homeostasis.stagnation_level),
                 inner_speech=synth_sp,
                 field_map=None if is_autonomous_neural else self.hippo.field_map,
+                pos_y=float(sp_out["believed_self_pos"][1]),
+                world_surprise=ws_v,
+                vis_pred_surprise=vs_v,
+                pred_opp_presence=op_v,
+                carrier_vz=float(obs["self_vel"][2]) if is_carrying_primary_objective(prop) else 0.0,
+                wall_bumped=wall_b_flag,
             )
             human_ov = bool(st_out.get("human_override", False))
             if is_autonomous_neural and not human_ov:
-                self.hippo.field_map.set_strategic_lane_weights(1.0, 1.0, 1.0)
+                if self.is_spectate_mode and bool(getattr(self.cfg, "enable_strategy_kb", False)):
+                    # Plan-B: Gentle Gemma-4 / Strategy-DB automatic reflection in Spectate mode (0.35x damped, peace-time only!)
+                    lw_g = st_out.get("lane_weights", (1.0, 1.0, 1.0))
+                    g_blend = 0.35
+                    self.hippo.field_map.set_strategic_lane_weights(
+                        1.0 + g_blend * (float(lw_g[0]) - 1.0),
+                        1.0 + g_blend * (float(lw_g[1]) - 1.0),
+                        1.0 + g_blend * (float(lw_g[2]) - 1.0),
+                    )
+                    strat_cur_m = float(st_out["curiosity_mult"])
+                    strat_obj_m = float(st_out["objective_mult"])
+                    strat_caut_d = g_blend * float(st_out["caution_delta"])
+                    strat_soft_g = g_blend
+                    strat_peace_mode = st_out["peace_goal_mode_override"]
+                else:
+                    self.hippo.field_map.set_strategic_lane_weights(1.0, 1.0, 1.0)
             else:
                 if is_autonomous_neural and human_ov:
                     lw_h = st_out.get("lane_weights", (1.0, 1.0, 1.0))
                     self.hippo.field_map.set_strategic_lane_weights(float(lw_h[0]), float(lw_h[1]), float(lw_h[2]))
+                    strat_soft_g = 0.50
                 strat_cur_m = float(st_out["curiosity_mult"])
                 strat_obj_m = float(st_out["objective_mult"])
                 strat_caut_d = float(st_out["caution_delta"])
@@ -1962,6 +1994,7 @@ class LocalCpuBrainAgentDriver:
             self.last_focus_xyz = gwt_out["topdown_focus_xyz"].copy()
             self.last_vis_pred_surprise = float(gwt_out.get("vis_pred_surprise", 0.0))
             self.last_world_surprise = float(gwt_out.get("world_surprise", 0.0))
+            self.last_pred_opp_presence = float(gwt_out.get("pred_opp_presence", 0.0))
             self.last_ignition = float(gwt_out.get("ignition", 0.0))
             self.last_self_surprise = float(gwt_out.get("self_surprise", 0.0))
             em_rsi = gwt_out.get("emitted_pkt_rsi", (0, 0, 0))
@@ -2005,6 +2038,7 @@ class LocalCpuBrainAgentDriver:
                 strategic_curiosity_mult=strat_cur_m,
                 strategic_objective_mult=strat_obj_m,
                 strategic_caution_delta=strat_caut_d,
+                strategic_soft_gain=strat_soft_g,
                 mip_info_out=mip_info,
                 compute_causal_mip=self.enable_mip_telemetry,
                 explore_boost=exp_boost,
@@ -2779,6 +2813,8 @@ def run_arena_slot_worker_process(
                 # Strictly enforce zero hand-crafted compass prior bias on BOTH teams during inference spectate!
                 learner_driver.cfg.scaffold_prior_scale = 0.0
                 opp_driver.cfg.scaffold_prior_scale = 0.0
+            learner_driver.is_spectate_mode = is_spectate
+            opp_driver.is_spectate_mode = is_spectate
             learner_driver.rebind_brain(slot_id, eff_l_pol, eff_l_train)
             learner_driver.reset_gen_diagnostics()
             learner_driver.explore_sched.set_external_boost(0.0 if is_spectate else float(g_cmd.get("explore_boost", 0.0)))
@@ -3697,6 +3733,19 @@ def run_arena_pbt_coordinator(
                 next_gen_plateau_boost = 0.55
                 stagnant_gens = 0
 
+            _SHORT_DIAG_TAG = {
+                "HEALTHY_GROWTH": "OK",
+                "ADV_STALL": "ADV",
+                "ENTROPY_COLLAPSE": "COL",
+                "ENTROPY_CHAOS": "CHS",
+                "STAGNATION_WALL": "STG",
+                "REWARD_HACK_SUSPECT": "HCK",
+            }
+            rb_info_str = (
+                f"RB:{','.join(f'S#{x}' for x in rolled_back_slots)}({diag_report.get('rollback_reason', '')})"
+                if rolled_back_slots
+                else ""
+            )
             gen_rec = {
                 "generation": g,
                 "champion_slot": champ_slot,
@@ -3717,6 +3766,13 @@ def run_arena_pbt_coordinator(
                         "l": int(gen_results.get(i, {}).get("losses", 0)),
                         "d": int(gen_results.get(i, {}).get("draws", 0)),
                         "opp": opp_meta_for_slot[i][0],
+                        "diag_tag": "+".join(
+                            _SHORT_DIAG_TAG.get(t, t[:3]) for t in diag_report["slot_tags"].get(i, ["HEALTHY_GROWTH"])
+                        ),
+                        "q_sp": round(float(scorecards[i]["q_active_spread"]), 2),
+                        "div": round(float(scorecards[i]["intended_diversity_norm"]), 2),
+                        "adv_dw": round(float(scorecards[i]["adv_delta_w"]), 3),
+                        "hack_pen": round(float(scorecards[i]["hack_penalty"]), 1),
                     }
                     for i in range(pop_n)
                 ],
@@ -3734,6 +3790,7 @@ def run_arena_pbt_coordinator(
                     "healthy_buffer_gens": list(diag_report["healthy_buffer_gens"]),
                     "rollback_slots": rolled_back_slots,
                     "rollback_reason": str(diag_report.get("rollback_reason", "")) if rolled_back_slots else "",
+                    "rollback_info": rb_info_str,
                     "priority_sparring_slot": int(next_priority_sparring_slot),
                     "allow_best_ckpt_save": bool(diag_report["allow_best_ckpt_save"]),
                     "trend_note": str(diag_report["trend_note"]),
@@ -3762,6 +3819,11 @@ def run_arena_pbt_coordinator(
                 "champ_score": gen_rec["champion_score"],
                 "sleep_loss": gen_rec["mean_sleep_loss"],
                 "league_size": gen_rec["league_size"],
+                "mean_entropy": gen_rec["mean_entropy"],
+                "healthy_buf": int(diag_report["healthy_buffer_len"]),
+                "trend_note": str(diag_report["trend_note"]),
+                "rollback_info": rb_info_str,
+                "priority_spar": int(next_priority_sparring_slot),
                 "saved_ckpt": bool(checkpoint_dir),
                 "slots": gen_rec["slots"],
             })
@@ -3799,6 +3861,7 @@ def run_arena_pbt_coordinator(
             })
 
         if history and (not stop_ev.is_set()) and (not abort_save_ev.is_set()):
+            last_mon = history[-1].get("monitor", {}) if isinstance(history[-1].get("monitor"), dict) else {}
             _emit_pbt_stat({
                 "evt": "train_complete",
                 "gen": len(history),
@@ -3809,6 +3872,11 @@ def run_arena_pbt_coordinator(
                 "champ_score": history[-1]["champion_score"],
                 "sleep_loss": history[-1]["mean_sleep_loss"],
                 "league_size": history[-1]["league_size"],
+                "mean_entropy": history[-1].get("mean_entropy", 0.5),
+                "healthy_buf": int(last_mon.get("healthy_buffer_len", 0)),
+                "trend_note": str(last_mon.get("trend_note", "INIT")),
+                "rollback_info": str(last_mon.get("rollback_info", "")),
+                "priority_spar": int(last_mon.get("priority_sparring_slot", -1)),
                 "saved_ckpt": bool(checkpoint_dir),
                 "slots": history[-1]["slots"],
             })
@@ -3906,8 +3974,7 @@ def run_2v2_spectate_worker_process(
         d_cfg = Brain3DConfig(**asdict(cfg))
         if p_i != 0:
             d_cfg.enable_strategy_kb = False  # Only A1 drives Strategy KB SQLite/Ollama
-        drivers.append(
-            LocalCpuBrainAgentDriver(
+        drv_i = LocalCpuBrainAgentDriver(
                 d_cfg,
                 brain_id=(0 if team_signs[p_i] > 0 else 1),
                 worker_id=0,
@@ -3919,7 +3986,8 @@ def run_2v2_spectate_worker_process(
                 cog_phase=(0 if team_signs[p_i] > 0 else 2),
                 enable_mip_telemetry=(p_i == 0),
             )
-        )
+        drv_i.is_spectate_mode = True
+        drivers.append(drv_i)
 
     rosetta = LiveRosettaStoneProbe(ema_decay=0.9990)
     last_radio_tx_tick = [-999, -999, -999, -999]
@@ -3970,6 +4038,11 @@ def run_2v2_spectate_worker_process(
                     ),
                     comm_kl_bits=d_i.latest_comm_kl_bits,
                     ally_comm_kl_bits=d_i.latest_ally_comm_kl_bits,
+                    stage_id=(
+                        int(d_i.latest_ubnt_ctx["obs"].get("stage_id", cfg.default_stage_id))
+                        if d_i.latest_ubnt_ctx is not None
+                        else int(cfg.default_stage_id)
+                    ),
                 )
 
         if (now_t - last_rosetta_emit_ts) >= 0.55:
