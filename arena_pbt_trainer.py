@@ -75,6 +75,7 @@ from task_profiles_3d import (
     PROPRIO_IDX_AUDIO_LOUD,
     PROPRIO_IDX_HAZARD,
     PROPRIO_IDX_OBJ_PROGRESS,
+    PROPRIO_IDX_POS_Z,
     PROPRIO_IDX_RESOURCE_CARRIER,
     PROPRIO_IDX_SURFACE_POSTURE,
     PROPRIO_IDX_TRANSIT_RESPAWN,
@@ -154,6 +155,10 @@ PBT_ARCHETYPES: List[Dict[str, Any]] = [
         "policy_temp": 0.30,
         "survival_veto_threshold": 0.38,
         "frac_memory_alpha": 0.68,
+        "d3qn_lr_mult": 1.95,
+        "q_fusion_wm_ratio": 0.42,
+        "commit_hold_scale": 1.12,
+        "circuit_gate_scale": 1.00,
     },
     {
         "archetype": "TurfController",
@@ -164,6 +169,10 @@ PBT_ARCHETYPES: List[Dict[str, Any]] = [
         "policy_temp": 0.36,
         "survival_veto_threshold": 0.42,
         "frac_memory_alpha": 0.48,
+        "d3qn_lr_mult": 1.75,
+        "q_fusion_wm_ratio": 0.50,
+        "commit_hold_scale": 0.92,
+        "circuit_gate_scale": 1.08,
     },
     {
         "archetype": "StealthInterceptor",
@@ -174,6 +183,10 @@ PBT_ARCHETYPES: List[Dict[str, Any]] = [
         "policy_temp": 0.28,
         "survival_veto_threshold": 0.46,
         "frac_memory_alpha": 0.36,
+        "d3qn_lr_mult": 1.80,
+        "q_fusion_wm_ratio": 0.52,
+        "commit_hold_scale": 0.88,
+        "circuit_gate_scale": 1.05,
     },
     {
         "archetype": "BalancedTactician",
@@ -184,8 +197,26 @@ PBT_ARCHETYPES: List[Dict[str, Any]] = [
         "policy_temp": 0.33,
         "survival_veto_threshold": 0.41,
         "frac_memory_alpha": 0.52,
+        "d3qn_lr_mult": 1.80,
+        "q_fusion_wm_ratio": 0.45,
+        "commit_hold_scale": 1.00,
+        "circuit_gate_scale": 1.00,
     },
 ]
+
+PBT_GENE_BOUNDS: Tuple[Tuple[str, float, float], ...] = (
+    ("lr_scale", 0.35, 2.20),
+    ("curiosity_fog_gain", 0.40, 2.40),
+    ("stn_stealth_gain", 0.45, 2.30),
+    ("policy_temp", 0.16, 0.42),
+    ("survival_veto_threshold", 0.28, 0.58),
+    ("frac_memory_alpha", 0.24, 0.84),
+    ("d3qn_lr_mult", 1.10, 2.60),
+    ("q_fusion_wm_ratio", 0.25, 0.70),
+    ("commit_hold_scale", 0.65, 1.45),
+    ("circuit_gate_scale", 0.60, 1.40),
+)
+PBT_GENE_BOUNDS_MAP: Dict[str, Tuple[float, float]] = {k: (lo, hi) for k, lo, hi in PBT_GENE_BOUNDS}
 
 
 def compute_elo_update(elo_a: float, elo_b: float, score_a: float, k_factor: float = 24.0) -> Tuple[float, float]:
@@ -330,9 +361,10 @@ def _crossover_and_mutate_slot_genes(
     loser_genes: Dict[str, Any],
     rng: np.random.Generator,
     scaffold_prior_scale: float,
+    gene_nudges: Optional[Dict[str, float]] = None,
 ) -> Dict[str, Any]:
     """
-    QD Niche-Preserving Gene Crossover & Exploration:
+    QD Niche-Preserving Gene Crossover & Exploration (v2.5: 10 shape-compatible genes + safe prescription nudges):
       - Keeps each slot anchored to its home tactical archetype role (`ObjectiveStriker`, `TurfController`,
         `StealthInterceptor`, `BalancedTactician`) so the population never collapses into 4 identical clones.
       - Blends 65% Champion + 20% Loser + 15% Home-Archetype anchor before applying bounded exploration noise.
@@ -341,20 +373,329 @@ def _crossover_and_mutate_slot_genes(
     out_genes = dict(champ_genes)
     out_genes["archetype"] = str(home_arch["archetype"])
     out_genes["scaffold_prior_scale"] = float(scaffold_prior_scale)
-    for gk, lo, hi in (
-        ("lr_scale", 0.35, 2.20),
-        ("curiosity_fog_gain", 0.40, 2.40),
-        ("stn_stealth_gain", 0.45, 2.30),
-        ("policy_temp", 0.16, 0.42),
-        ("survival_veto_threshold", 0.28, 0.58),
-        ("frac_memory_alpha", 0.24, 0.84),
-    ):
+    nudges = gene_nudges if isinstance(gene_nudges, dict) else {}
+    for gk, lo, hi in PBT_GENE_BOUNDS:
         v_c = float(champ_genes.get(gk, home_arch[gk]))
         v_l = float(loser_genes.get(gk, home_arch[gk]))
         v_h = float(home_arch[gk])
         blended = 0.65 * v_c + 0.20 * v_l + 0.15 * v_h
-        out_genes[gk] = float(np.clip(blended * float(rng.uniform(0.88, 1.14)), lo, hi))
+        nudge_mult = float(np.clip(nudges.get(gk, 1.0), 0.78, 1.28))
+        out_genes[gk] = float(np.clip(blended * nudge_mult * float(rng.uniform(0.88, 1.14)), lo, hi))
     return out_genes
+
+
+def _apply_safe_gene_nudges(genes: Dict[str, Any], nudges: Optional[Dict[str, float]]) -> Dict[str, Any]:
+    """Apply bounded multiplicative early-warning prescriptions strictly within `PBT_GENE_BOUNDS`."""
+    if not nudges:
+        return genes
+    out = dict(genes)
+    for gk, mult in nudges.items():
+        if gk in PBT_GENE_BOUNDS_MAP:
+            lo, hi = PBT_GENE_BOUNDS_MAP[gk]
+            cur = float(out.get(gk, 0.5 * (lo + hi)))
+            out[gk] = float(np.clip(cur * float(np.clip(mult, 0.78, 1.28)), lo, hi))
+    return out
+
+
+def compute_slot_scorecard_and_fitness(
+    raw_result: Dict[str, Any],
+    elo: float,
+    matchmaking: str,
+    w_shape: float,
+    adv_delta_w: float = 0.0,
+) -> Tuple[float, Dict[str, Any]]:
+    """
+    PBT v2.5 6-Axis Diagnostic Scorecard & Anti-Hack Composite Fitness (Pure NumPy, Barrier-1 safe):
+      1. Competitive Axis: win_score, elo, bounded mean_score (primary anchor)
+      2. Objective Execution Axis: carrier_advance (+Z velocity while carrying), carrier_step_ratio, obj_prog_mean
+      3. Neural Differentiation ("心の声"): q_active_spread (M0..M6), adv_delta_w, intended_diversity_norm, top1_share
+      4. Physical Non-Stagnation Axis: stagnation_ratio, wall_bumps_per_min
+      5. Anti-Hack / Cowardice Axis: own_half_ratio, hack_penalty (turf-farming without wins, wall-camping, Q-lock)
+      6. World-Model Health Axis: vis_mae, world_surprise
+    """
+    wins = int(raw_result.get("wins", 0))
+    losses = int(raw_result.get("losses", 0))
+    draws = int(raw_result.get("draws", 0))
+    total_g = max(1, wins + losses + draws)
+    win_score = (float(wins) + 0.5 * float(draws)) / float(total_g)
+    raw_sc = float(raw_result.get("mean_score", 0.0))
+    if not math.isfinite(raw_sc):
+        raw_sc = 0.0
+    bounded_sc = 4.0 * math.tanh(raw_sc / 8.0)
+
+    if matchmaking == "self_play":
+        base_fit = 10.0 * (win_score - 0.5) + 0.08 * (float(elo) - 1200.0) + float(w_shape) * bounded_sc
+    else:
+        base_fit = 6.0 * (win_score - 0.5) + bounded_sc + 0.15 * raw_sc
+
+    diag = raw_result.get("diag", {}) if isinstance(raw_result.get("diag"), dict) else {}
+    cog_steps = int(diag.get("cog_steps", 0))
+    mean_ent = float(raw_result.get("mean_entropy", 0.50))
+    q_spread = float(diag.get("q_active_spread", 0.0))
+    intended_div = float(diag.get("intended_diversity_norm", 0.50))
+    intended_uniq = int(diag.get("intended_unique_cands", 0))
+    intended_top1 = float(diag.get("intended_top1_share", 0.50))
+    carrier_adv = float(diag.get("carrier_advance", 0.0))
+    carrier_ratio = float(diag.get("carrier_step_ratio", 0.0))
+    obj_prog = float(diag.get("obj_prog_mean", 0.0))
+    stag_ratio = float(diag.get("stagnation_ratio", 0.0))
+    wall_bpm = float(diag.get("wall_bumps_per_min", 0.0))
+    own_half = float(diag.get("own_half_ratio", 0.0))
+    vis_mae = float(diag.get("vis_mae", 0.0))
+    wsurp = float(diag.get("world_surprise", 0.0))
+    adv_dw = float(adv_delta_w) if math.isfinite(float(adv_delta_w)) else 0.0
+
+    # Bounded quality bonus (only active when telemetry has real cognitive steps)
+    quality_bonus = 0.0
+    hack_penalty = 0.0
+    if cog_steps >= 8:
+        q_sp_bon = 0.55 * float(np.clip((q_spread - 0.18) / 0.85, -0.35, 1.0))
+        carry_bon = 0.45 * float(np.clip(carrier_adv / 3.5, -0.25, 1.0)) + 0.20 * float(np.clip(carrier_ratio / 0.12, 0.0, 1.0))
+        div_bon = 0.30 * (1.0 - abs(float(np.clip(intended_div, 0.0, 1.0)) - 0.55) / 0.55)
+        quality_bonus = float(np.clip(q_sp_bon + carry_bon + div_bon, -1.50, 1.50))
+
+        # Anti-hack / anti-stagnation penalties
+        # 1) Turf-farming / score inflation without winning or engaging objective
+        if win_score <= 0.25 and raw_sc >= 25.0 and carrier_ratio < 0.03:
+            hack_penalty += min(1.80, 0.90 + 0.025 * (raw_sc - 25.0))
+        # 2) Persistent physical stagnation & wall-pushing
+        if stag_ratio > 0.30:
+            hack_penalty += min(1.50, 4.0 * (stag_ratio - 0.30))
+        if wall_bpm > 8.0:
+            hack_penalty += min(1.20, 0.08 * (wall_bpm - 8.0))
+        # 3) Own-half cowardice camp while not winning
+        if own_half > 0.72 and win_score < 0.50:
+            hack_penalty += min(1.20, 4.0 * (own_half - 0.72))
+        # 4) Extreme raw Q-head fixation ("心の声" collapse) while not winning
+        if intended_top1 > 0.92 and win_score < 0.50:
+            hack_penalty += 0.90
+        hack_penalty = float(np.clip(hack_penalty, 0.0, 4.50))
+
+    comp_fit = float(base_fit + quality_bonus - hack_penalty)
+    scorecard = {
+        "cog_steps": cog_steps,
+        "win_score": round(win_score, 3),
+        "mean_score": round(raw_sc, 2),
+        "elo": round(float(elo), 2),
+        "mean_entropy": round(mean_ent, 4),
+        "q_active_spread": round(q_spread, 4),
+        "adv_delta_w": round(adv_dw, 5),
+        "intended_diversity_norm": round(intended_div, 4),
+        "intended_unique_cands": intended_uniq,
+        "intended_top1_share": round(intended_top1, 4),
+        "carrier_advance": round(carrier_adv, 3),
+        "carrier_step_ratio": round(carrier_ratio, 4),
+        "obj_prog_mean": round(obj_prog, 4),
+        "stagnation_ratio": round(stag_ratio, 4),
+        "wall_bumps_per_min": round(wall_bpm, 2),
+        "own_half_ratio": round(own_half, 4),
+        "vis_mae": round(vis_mae, 4),
+        "world_surprise": round(wsurp, 4),
+        "quality_bonus": round(quality_bonus, 3),
+        "hack_penalty": round(hack_penalty, 3),
+        "composite_fitness": round(comp_fit, 3),
+    }
+    return comp_fit, scorecard
+
+
+class PBTEarlyWarningMonitor:
+    """
+    PBT v2.5 Lightweight Early-Warning Sign Detector & Healthy Snapshot Rollback Guard (<1ms/gen, Zero-PyTorch):
+      - Detects 5 concrete pathology signs (`ADV_STALL`, `ENTROPY_COLLAPSE`, `ENTROPY_CHAOS`,
+        `STAGNATION_WALL`, `REWARD_HACK_SUSPECT`) from per-generation 6-axis scorecards.
+      - Zero intervention during `HEALTHY_GROWTH` (prevents over-tuning); enforces per-tag cooldowns and
+        tracks recovery when a previously flagged slot returns to healthy growth.
+      - Maintains a `maxlen=2` Pure-NumPy `healthy_weights_buffer` (verified healthy Champion snapshots) so
+        population-wide or unhealthy-champion collapse can safely roll back instead of compounding corruption.
+    """
+
+    SERIOUS_TAGS = ("ADV_STALL", "ENTROPY_COLLAPSE", "STAGNATION_WALL", "REWARD_HACK_SUSPECT")
+
+    def __init__(self, pop_size: int = 4, healthy_buf_len: int = 2):
+        self.pop_size = max(1, int(pop_size))
+        self.healthy_weights_buffer: deque = deque(maxlen=max(1, int(healthy_buf_len)))
+        self.slot_cooldowns: Dict[int, Dict[str, int]] = {i: {} for i in range(self.pop_size)}
+        self.slot_recovering: Dict[int, str] = {}
+        self.pop_rollback_cooldown: int = 0
+        self.elo_history: List[float] = []
+
+    def _tick_cooldowns(self) -> None:
+        if self.pop_rollback_cooldown > 0:
+            self.pop_rollback_cooldown -= 1
+        for sid in list(self.slot_cooldowns.keys()):
+            cd = self.slot_cooldowns[sid]
+            for tag in list(cd.keys()):
+                if cd[tag] <= 1:
+                    del cd[tag]
+                else:
+                    cd[tag] -= 1
+
+    def _can_prescribe(self, slot_id: int, tag: str) -> bool:
+        return int(self.slot_cooldowns.setdefault(slot_id, {}).get(tag, 0)) <= 0
+
+    def _mark_prescribed(self, slot_id: int, tag: str, cooldown: int = 2) -> None:
+        self.slot_cooldowns.setdefault(slot_id, {})[tag] = max(1, int(cooldown))
+        self.slot_recovering[slot_id] = tag
+
+    def evaluate_generation(
+        self,
+        gen_idx: int,
+        scorecards: Dict[int, Dict[str, Any]],
+        slot_genes: List[Dict[str, Any]],
+        champ_slot: int,
+        ranked: List[int],
+        champ_state_np: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        self._tick_cooldowns()
+        pop_n = len(slot_genes)
+        slot_tags: Dict[int, List[str]] = {}
+        slot_prescriptions: Dict[int, List[str]] = {}
+        slot_gene_nudges: Dict[int, Dict[str, float]] = {i: {} for i in range(pop_n)}
+        slot_explore_overrides: Dict[int, Optional[float]] = {i: None for i in range(pop_n)}
+        recovered_slots: Dict[int, str] = {}
+        priority_sparring_slot: int = -1
+        worst_hack_pen: float = 0.0
+
+        for i in range(pop_n):
+            sc = scorecards.get(i, {})
+            cog_steps = int(sc.get("cog_steps", 0))
+            tags: List[str] = []
+            presc: List[str] = []
+            nudges = slot_gene_nudges[i]
+
+            if cog_steps >= 20:
+                adv_dw = float(sc.get("adv_delta_w", 0.0))
+                q_sp = float(sc.get("q_active_spread", 0.5))
+                top1 = float(sc.get("intended_top1_share", 0.5))
+                div_n = float(sc.get("intended_diversity_norm", 0.5))
+                ent = float(sc.get("mean_entropy", 0.5))
+                w_sc = float(sc.get("win_score", 0.5))
+                stag = float(sc.get("stagnation_ratio", 0.0))
+                wbpm = float(sc.get("wall_bumps_per_min", 0.0))
+                hpen = float(sc.get("hack_penalty", 0.0))
+
+                # 1) ADV_STALL (TT-D3QN advantage head frozen / flat Q-spread)
+                if (adv_dw < 0.008 and q_sp < 0.22) or (top1 > 0.92 and q_sp < 0.25):
+                    tags.append("ADV_STALL")
+                    if self._can_prescribe(i, "ADV_STALL"):
+                        nudges["d3qn_lr_mult"] = nudges.get("d3qn_lr_mult", 1.0) * 1.14
+                        nudges["lr_scale"] = nudges.get("lr_scale", 1.0) * 1.08
+                        self._mark_prescribed(i, "ADV_STALL", cooldown=2)
+                        presc.append("d3qn_lr_mult*1.14,lr*1.08")
+
+                # 2) ENTROPY_COLLAPSE (premature local-optimum fixation)
+                if ent < 0.25 and (div_n < 0.22 or w_sc < 0.50):
+                    tags.append("ENTROPY_COLLAPSE")
+                    if self._can_prescribe(i, "ENTROPY_COLLAPSE"):
+                        slot_explore_overrides[i] = 0.30
+                        nudges["policy_temp"] = nudges.get("policy_temp", 1.0) * 1.12
+                        self._mark_prescribed(i, "ENTROPY_COLLAPSE", cooldown=2)
+                        presc.append("exp_boost=0.30,temp*1.12")
+
+                # 3) ENTROPY_CHAOS (high-entropy random dice-rolling)
+                if ent > 0.72:
+                    tags.append("ENTROPY_CHAOS")
+                    slot_explore_overrides[i] = 0.0
+                    if self._can_prescribe(i, "ENTROPY_CHAOS"):
+                        nudges["policy_temp"] = nudges.get("policy_temp", 1.0) * 0.90
+                        self._mark_prescribed(i, "ENTROPY_CHAOS", cooldown=2)
+                        presc.append("exp_boost=0.0,temp*0.90")
+
+                # 4) STAGNATION_WALL (stagnation / wall-pushing loop)
+                if stag > 0.32 or wbpm > 10.0:
+                    tags.append("STAGNATION_WALL")
+                    if self._can_prescribe(i, "STAGNATION_WALL"):
+                        nudges["commit_hold_scale"] = nudges.get("commit_hold_scale", 1.0) * 0.90
+                        nudges["frac_memory_alpha"] = nudges.get("frac_memory_alpha", 1.0) * 0.92
+                        self._mark_prescribed(i, "STAGNATION_WALL", cooldown=2)
+                        presc.append("commit*0.90,alpha*0.92")
+
+                # 5) REWARD_HACK_SUSPECT (score inflation / own-half camp without wins)
+                if hpen >= 1.20:
+                    tags.append("REWARD_HACK_SUSPECT")
+                    if hpen > worst_hack_pen:
+                        worst_hack_pen = hpen
+                        priority_sparring_slot = i
+                    if self._can_prescribe(i, "REWARD_HACK_SUSPECT"):
+                        nudges["curiosity_fog_gain"] = nudges.get("curiosity_fog_gain", 1.0) * 0.90
+                        self._mark_prescribed(i, "REWARD_HACK_SUSPECT", cooldown=2)
+                        presc.append("priority_sparring,fog*0.90")
+
+            if not tags:
+                tags = ["HEALTHY_GROWTH"]
+                if i in self.slot_recovering:
+                    prev_tag = self.slot_recovering.pop(i)
+                    recovered_slots[i] = prev_tag
+                    presc.append(f"RECOVERED({prev_tag})")
+
+            slot_tags[i] = tags
+            slot_prescriptions[i] = presc
+
+        # Healthy Champion Snapshot Ring Buffer (Melon Game `healthy_weights_buffer` adapted for PBT)
+        champ_tags = slot_tags.get(champ_slot, ["HEALTHY_GROWTH"])
+        champ_sc = scorecards.get(champ_slot, {})
+        champ_elo = float(champ_sc.get("elo", 1200.0))
+        self.elo_history.append(champ_elo)
+        champ_serious_cnt = sum(1 for t in champ_tags if t in self.SERIOUS_TAGS)
+        allow_best_ckpt_save = ("REWARD_HACK_SUSPECT" not in champ_tags) and (champ_serious_cnt < 2)
+
+        if champ_tags == ["HEALTHY_GROWTH"] and champ_state_np is not None:
+            self.healthy_weights_buffer.append({
+                "gen": int(gen_idx),
+                "elo": champ_elo,
+                "genes": dict(slot_genes[champ_slot]),
+                "state": champ_state_np,
+            })
+
+        # Safe Rollback Decision (never thrashes: guarded by `pop_rollback_cooldown`)
+        rollback_slots: List[int] = []
+        rollback_reason: str = ""
+        rollback_snapshot: Optional[Dict[str, Any]] = None
+        if len(self.healthy_weights_buffer) > 0 and self.pop_rollback_cooldown == 0 and pop_n >= 2:
+            all_serious = all(
+                any(t in self.SERIOUS_TAGS for t in slot_tags.get(i, []))
+                for i in range(pop_n)
+            )
+            loser_slot = int(ranked[-1])
+            loser_serious_cnt = sum(1 for t in slot_tags.get(loser_slot, []) if t in self.SERIOUS_TAGS)
+            if gen_idx >= 2 and all_serious:
+                n_rescue = min(2, max(1, pop_n // 2))
+                rollback_slots = [int(x) for x in ranked[-n_rescue:]]
+                rollback_reason = "POP_WIDE_PATHOLOGY"
+                rollback_snapshot = self.healthy_weights_buffer[-1]
+                self.pop_rollback_cooldown = 2
+            elif champ_serious_cnt >= 1 and loser_serious_cnt >= 2:
+                rollback_slots = [loser_slot]
+                rollback_reason = "UNHEALTHY_CHAMP_LOSER_RESCUE"
+                rollback_snapshot = self.healthy_weights_buffer[-1]
+                self.pop_rollback_cooldown = 1
+
+        # Non-intrusive growth trend note (no auto-extension of generation budget!)
+        trend_note = "INIT"
+        if len(self.elo_history) >= 3:
+            d_elo = self.elo_history[-1] - self.elo_history[-3]
+            if d_elo >= 12.0:
+                trend_note = "UPWARD_TREND"
+            elif d_elo <= -8.0:
+                trend_note = "DECLINING"
+            else:
+                trend_note = "STEADY"
+
+        return {
+            "slot_tags": slot_tags,
+            "slot_prescriptions": slot_prescriptions,
+            "slot_gene_nudges": slot_gene_nudges,
+            "slot_explore_overrides": slot_explore_overrides,
+            "recovered_slots": recovered_slots,
+            "priority_sparring_slot": int(priority_sparring_slot),
+            "allow_best_ckpt_save": bool(allow_best_ckpt_save),
+            "rollback_slots": rollback_slots,
+            "rollback_reason": rollback_reason,
+            "rollback_snapshot": rollback_snapshot,
+            "healthy_buffer_len": len(self.healthy_weights_buffer),
+            "healthy_buffer_gens": [int(x["gen"]) for x in self.healthy_weights_buffer],
+            "trend_note": trend_note,
+        }
 
 
 # ==============================================================================
@@ -1067,6 +1408,11 @@ def run_population_gpu_server_process(
     engines[0].infer_conscious_gwt_batch([warmup_req])
     engines[0].infer_conscious_gwt_batch([warmup_req, dict(warmup_req, slot_id=1)])
 
+    # PBT v2.5 zero-cost per-generation `adv_head/cand_enc` evolution baselines (Pure NumPy)
+    adv_baselines: Dict[int, np.ndarray] = {
+        i: engines[i].get_d3qn_adv_flat_np() for i in range(pop_size)
+    }
+
     ready_ev.set()
 
     try:
@@ -1087,7 +1433,31 @@ def run_population_gpu_server_process(
                         if "genes" in pay:
                             apply_checkpoint_genes_to_cfg(engines[sid].cfg, pay["genes"])
                         engines[sid].load_weights_state_dict(pay["state"], lr_scale=engines[sid].cfg.lr_scale)
+                        if sid < pop_size:
+                            adv_baselines[sid] = engines[sid].get_d3qn_adv_flat_np()
                         ctrl_resp_q.put({"ok": True})
+                    elif cmd == "set_slot_genes":
+                        sid = int(pay["slot_id"])
+                        if "genes" in pay:
+                            apply_checkpoint_genes_to_cfg(engines[sid].cfg, pay["genes"])
+                            engines[sid].sync_optimizer_lrs_from_cfg()
+                        ctrl_resp_q.put({"ok": True})
+                    elif cmd == "snapshot_adv_baselines":
+                        for i in range(pop_size):
+                            adv_baselines[i] = engines[i].get_d3qn_adv_flat_np()
+                        ctrl_resp_q.put({"ok": True})
+                    elif cmd == "consume_adv_deltas":
+                        deltas: Dict[int, float] = {}
+                        for i in range(pop_size):
+                            cur_v = engines[i].get_d3qn_adv_flat_np()
+                            prev_v = adv_baselines.get(i)
+                            if prev_v is not None and prev_v.shape == cur_v.shape:
+                                denom = max(1e-6, float(np.linalg.norm(prev_v)))
+                                deltas[i] = float(np.linalg.norm(cur_v - prev_v) / denom)
+                            else:
+                                deltas[i] = 0.0
+                            adv_baselines[i] = cur_v
+                        ctrl_resp_q.put({"ok": True, "adv_deltas": deltas})
                     elif cmd == "sleep_all_learners":
                         ep_cnt = int(pay.get("epochs", 4))
                         losses = [
@@ -1258,6 +1628,57 @@ class LocalCpuBrainAgentDriver:
         self.latest_radio_wire_str: str = ""
         self._last_alive_pos_xz: Optional[np.ndarray] = None
         self._last_alive_pos_y: Optional[float] = None
+        self.reset_gen_diagnostics()
+
+    def reset_gen_diagnostics(self) -> None:
+        """Reset O(1) per-generation 6-axis diagnostic accumulators (zero extra compute)."""
+        self._diag_phys_sec: float = 0.0
+        self._diag_wall_bumps: int = 0
+        self._diag_cog_steps: int = 0
+        self._diag_q_spread_sum: float = 0.0
+        self._diag_intended_counts: np.ndarray = np.zeros(7, dtype=np.int64)
+        self._diag_carrier_steps: int = 0
+        self._diag_carrier_vz_sum: float = 0.0
+        self._diag_obj_prog_sum: float = 0.0
+        self._diag_stag_steps: int = 0
+        self._diag_own_half_steps: int = 0
+        self._diag_vis_mae_sum: float = 0.0
+        self._diag_vis_mae_n: int = 0
+        self._diag_wsurp_sum: float = 0.0
+
+    def consume_gen_diagnostics(self) -> Dict[str, Any]:
+        """Compute and return the 6-axis per-generation scorecard summary and reset accumulators."""
+        n_cog = max(0, int(self._diag_cog_steps))
+        cnts = self._diag_intended_counts.astype(np.float64)
+        c_sum = float(np.sum(cnts))
+        if c_sum > 0.0:
+            probs = cnts / c_sum
+            nz = probs[probs > 1e-12]
+            div_norm = float(-np.sum(nz * np.log(nz)) / math.log(7.0))
+            uniq_cands = int(np.sum(probs >= 0.02))
+            top1_share = float(np.max(probs))
+        else:
+            div_norm = 0.50
+            uniq_cands = 0
+            top1_share = 0.50
+        sim_mins = max(0.05, float(self._diag_phys_sec) / 60.0)
+        out = {
+            "cog_steps": n_cog,
+            "q_active_spread": float(self._diag_q_spread_sum / max(1, n_cog)),
+            "intended_diversity_norm": float(np.clip(div_norm, 0.0, 1.0)),
+            "intended_unique_cands": uniq_cands,
+            "intended_top1_share": float(np.clip(top1_share, 0.0, 1.0)),
+            "carrier_advance": float(self._diag_carrier_vz_sum / max(1, self._diag_carrier_steps)) if self._diag_carrier_steps > 0 else 0.0,
+            "carrier_step_ratio": float(self._diag_carrier_steps / max(1, n_cog)),
+            "obj_prog_mean": float(self._diag_obj_prog_sum / max(1, n_cog)),
+            "stagnation_ratio": float(self._diag_stag_steps / max(1, n_cog)),
+            "wall_bumps_per_min": float(self._diag_wall_bumps / sim_mins),
+            "own_half_ratio": float(self._diag_own_half_steps / max(1, n_cog)),
+            "vis_mae": float(self._diag_vis_mae_sum / max(1, self._diag_vis_mae_n)) if self._diag_vis_mae_n > 0 else 0.0,
+            "world_surprise": float(self._diag_wsurp_sum / max(1, n_cog)),
+        }
+        self.reset_gen_diagnostics()
+        return out
 
     @staticmethod
     def _resp_stash_for(resp_q: Any) -> Dict[int, Any]:
@@ -1383,7 +1804,7 @@ class LocalCpuBrainAgentDriver:
             )
         self._last_alive_pos_xz = np.asarray(sp_out["believed_self_pos"][[0, 2]], dtype=np.float32).copy()
         self._last_alive_pos_y = float(sp_out["believed_self_pos"][1])
-        self.hippo.field_map.update_tactile_bumper(
+        bumped_wall = self.hippo.field_map.update_tactile_bumper(
             sp_out["believed_self_pos"],
             obs["self_vel"],
             self.cached_pose,
@@ -1391,6 +1812,9 @@ class LocalCpuBrainAgentDriver:
             dt,
             is_respawning=(float(prop[PROPRIO_IDX_TRANSIT_RESPAWN]) >= 0.90),
         )
+        self._diag_phys_sec += float(max(0.0, dt))
+        if bumped_wall:
+            self._diag_wall_bumps += 1
 
         rid_gwt: Optional[int] = None
         want_cog = want_cog_pre or respawn_ev
@@ -1635,10 +2059,30 @@ class LocalCpuBrainAgentDriver:
                 )
             if c_idx != self._last_commit_cand:
                 self._last_commit_cand = int(c_idx)
-                self._commit_hold_sec = 0.60 if carrying_now else 0.42
+                hold_sc = float(np.clip(getattr(self.cfg, "commit_hold_scale", 1.00), 0.65, 1.45))
+                self._commit_hold_sec = (0.60 if carrying_now else 0.42) * hold_sc
             else:
                 self._commit_hold_sec = max(0.0, self._commit_hold_sec - eff_cog_dt)
             self.explore_sched.record_choice(c_idx, ent_norm)
+
+            # PBT v2.5 O(1) 6-axis diagnostic accumulation (incl. raw `argmax(q_raw[0:7])` "心の声" diversity)
+            self._diag_cog_steps += 1
+            q_raw_act7 = np.asarray(gwt_out.get("q_raw_values", gwt_out["q_values"]), dtype=np.float32)[:7]
+            if q_raw_act7.size >= 7 and bool(np.all(np.isfinite(q_raw_act7))):
+                self._diag_q_spread_sum += float(np.max(q_raw_act7) - np.min(q_raw_act7))
+                self._diag_intended_counts[int(np.argmax(q_raw_act7))] += 1
+            if carrying_now:
+                self._diag_carrier_steps += 1
+                self._diag_carrier_vz_sum += float(obs["self_vel"][2])
+            self._diag_obj_prog_sum += float(prop[PROPRIO_IDX_OBJ_PROGRESS])
+            if float(self.homeostasis.stagnation_level) >= 0.45:
+                self._diag_stag_steps += 1
+            if float(prop[PROPRIO_IDX_POS_Z]) < 0.35:
+                self._diag_own_half_steps += 1
+            if bool(gwt_out.get("wm_has_prev_pred", False)):
+                self._diag_vis_mae_sum += float(gwt_out.get("wm_vis_mae", 0.0))
+                self._diag_vis_mae_n += 1
+            self._diag_wsurp_sum += float(gwt_out.get("world_surprise", 0.0))
 
             if c_idx != int(gwt_out.get("prov_chosen_idx", -1)):
                 self._rpc(
@@ -2336,6 +2780,7 @@ def run_arena_slot_worker_process(
                 learner_driver.cfg.scaffold_prior_scale = 0.0
                 opp_driver.cfg.scaffold_prior_scale = 0.0
             learner_driver.rebind_brain(slot_id, eff_l_pol, eff_l_train)
+            learner_driver.reset_gen_diagnostics()
             learner_driver.explore_sched.set_external_boost(0.0 if is_spectate else float(g_cmd.get("explore_boost", 0.0)))
 
             eff_opp_pol = "pure_neural" if is_spectate else str(g_cmd.get("opp_policy_mode", cfg.policy_mode))
@@ -2801,6 +3246,7 @@ def run_arena_slot_worker_process(
                 "stages_played": stages_played,
                 "transitions_sent": int(learner_driver.transitions_sent),
                 "mean_entropy": round(learner_driver.explore_sched.consume_mean_entropy(), 4),
+                "diag": learner_driver.consume_gen_diagnostics(),
             })
     finally:
         learner_driver.close()
@@ -2882,6 +3328,7 @@ def run_arena_pbt_coordinator(
 
     workers: List[Tuple[int, Any, Any]] = []
     league = OpponentLeaguePool(max_snapshots=8, seed=base_cfg.seed)
+    ew_monitor = PBTEarlyWarningMonitor(pop_size=pop_n, healthy_buf_len=2)
     slot_elos = [1200.0 for _ in range(pop_n)]
     slot_genes = [dict(PBT_ARCHETYPES[i % len(PBT_ARCHETYPES)]) for i in range(pop_n)]
     rng = np.random.default_rng(base_cfg.seed + 999)
@@ -2891,6 +3338,8 @@ def run_arena_pbt_coordinator(
     stagnant_gens = 0
     next_gen_plateau_boost = 0.0
     last_pop_mean_ent = 0.50
+    next_slot_explore_overrides: Dict[int, Optional[float]] = {i: None for i in range(pop_n)}
+    next_priority_sparring_slot: int = -1
 
     try:
         gpu_proc.start()
@@ -2958,21 +3407,38 @@ def run_arena_pbt_coordinator(
                 gen_scaf_scale = float(np.clip(float(scaffold_anneal_end), 0.0, 1.0))
             else:
                 gen_scaf_scale = scaf_start
-            for sg in slot_genes:
+            for i, sg in enumerate(slot_genes):
                 sg["scaffold_prior_scale"] = gen_scaf_scale
+                _gpu_ctrl("set_slot_genes", {"slot_id": i, "genes": sg})
+            _gpu_ctrl("snapshot_adv_baselines", {})
 
-            # v2.4.2 Entropy-Gated Adaptive & Periodic Exploration Boost:
+            # v2.5 Entropy-Gated Adaptive & Per-Slot Targeted Exploration Boost:
             # Never pile extra exploration noise onto an already high-entropy/under-converged population (`last_pop_mean_ent >= 0.72`)!
             ent_allow = float(np.clip((0.76 - last_pop_mean_ent) / 0.18, 0.0, 1.0))
             resume_boost = (0.45 if (resumed_from and g == 1) else (0.20 if (resumed_from and g == 2) else 0.0)) * ent_allow
             periodic_gen_boost = (0.35 if (g > 2 and (g % 4) == 0) else 0.0) * ent_allow
             gen_explore_boost = float(np.clip(max(resume_boost, next_gen_plateau_boost, periodic_gen_boost), 0.0, 1.0))
             next_gen_plateau_boost = 0.0
+            slot_explore_boosts: List[float] = []
+            for i in range(pop_n):
+                ov = next_slot_explore_overrides.get(i)
+                if ov is not None:
+                    slot_explore_boosts.append(float(np.clip(ov, 0.0, 1.0)))
+                else:
+                    slot_explore_boosts.append(gen_explore_boost)
+            next_slot_explore_overrides = {i: None for i in range(pop_n)}
 
             opp_meta_for_slot: Dict[int, Tuple[str, float, Optional[LeagueSnapshotEntry], int]] = {}
-            # In 4-slot self-play, assign 1 rotating slot per generation against an honest 1st-person goal-directed
-            # sparring anchor (`scaffold`) so the population never settles into a slow high-entropy equilibrium!
-            sparring_slot = ((g - 1) % pop_n) if (matchmaking == "self_play" and pop_n >= 4) else -1
+            # In 4-slot self-play, assign 1 slot per generation against an honest 1st-person goal-directed
+            # sparring anchor (`scaffold`). Prioritize any slot flagged with `REWARD_HACK_SUSPECT`!
+            if matchmaking == "self_play" and pop_n >= 4:
+                if 0 <= next_priority_sparring_slot < pop_n:
+                    sparring_slot = int(next_priority_sparring_slot)
+                else:
+                    sparring_slot = (g - 1) % pop_n
+            else:
+                sparring_slot = -1
+            next_priority_sparring_slot = -1
             for i in range(pop_n):
                 opp_shadow_slot = pop_n + i
                 use_sparring_anchor = (i == sparring_slot)
@@ -3014,7 +3480,7 @@ def run_arena_pbt_coordinator(
                     "sleep_after_ep": bool(enable_sleep and int(sleep_epochs) > 0),
                     "multi_stage_eval": bool(multi_stage_eval),
                     "base_stage_id": int(getattr(base_cfg, "default_stage_id", 1)),
-                    "explore_boost": gen_explore_boost,
+                    "explore_boost": slot_explore_boosts[i],
                 })
 
             _emit_pbt_stat({
@@ -3068,10 +3534,7 @@ def run_arena_pbt_coordinator(
             if stop_ev.is_set():
                 break
 
-            # Update Elo ratings & compute Anti-Reward-Hacking Win/Elo-Dominant Composite Fitness:
-            #   - Caps unbounded turf/splat score farming via `4.0 * tanh(mean_score / 8.0)`
-            #   - Decays dense score shaping weight (`1.0 -> 0.35`) across generations so real match Win/Elo rules!
-            fitness = np.zeros(pop_n, dtype=np.float32)
+            # 1) Update Elo ratings first from real match outcomes
             win_scores_gen = np.full(pop_n, 0.5, dtype=np.float32)
             gen_prog = float(g - 1) / float(max(1, int(generations) - 1)) if int(generations) > 1 else 0.0
             w_shape = 1.0 - 0.65 * gen_prog
@@ -3080,19 +3543,14 @@ def run_arena_pbt_coordinator(
                 total_g = max(1, int(r["wins"]) + int(r["losses"]) + int(r["draws"]))
                 win_score = (float(r["wins"]) + 0.5 * float(r["draws"])) / float(total_g)
                 win_scores_gen[i] = float(win_score)
-                raw_sc = float(r["mean_score"]) if math.isfinite(float(r["mean_score"])) else 0.0
-                bounded_sc = 4.0 * math.tanh(raw_sc / 8.0)
                 kind, opp_elo, hof_e, peer_idx = opp_meta_for_slot[i]
                 if matchmaking == "self_play":
                     new_a, new_b = compute_elo_update(slot_elos[i], opp_elo, win_score, k_factor=24.0)
                     slot_elos[i] = new_a
                     if kind == "hof" and hof_e is not None:
                         hof_e.elo = new_b
-                    fitness[i] = 10.0 * (win_score - 0.5) + 0.08 * (slot_elos[i] - 1200.0) + w_shape * bounded_sc
-                else:
-                    fitness[i] = 6.0 * (win_score - 0.5) + bounded_sc + 0.15 * raw_sc
 
-            # Offline Sleep S-1..S-4 across all learners (serialized BEFORE Ollama 12B via sleep gate!)
+            # 2) Offline Sleep S-1..S-4 across all learners (serialized BEFORE Ollama 12B via sleep gate!)
             eff_sleep_ep = max(0, int(sleep_epochs)) if enable_sleep else 0
             strat_db_for_gate = str(getattr(base_cfg, "strategy_db_path", "") or "").strip() if bool(getattr(base_cfg, "enable_strategy_kb", False)) else ""
             if eff_sleep_ep > 0:
@@ -3120,9 +3578,37 @@ def run_arena_pbt_coordinator(
                     set_sleep_consolidation_active(strat_db_for_gate, False)
                 sleep_stat = {"mean_sleep_loss": 0.0}
 
+            # 3) PBT v2.5 6-Axis Scorecard, Anti-Hack Composite Fitness & Early-Warning Sign Detection (<1ms!)
+            adv_delta_resp = _gpu_ctrl("consume_adv_deltas", {})
+            adv_deltas_map = adv_delta_resp.get("adv_deltas", {}) if isinstance(adv_delta_resp, dict) else {}
+            fitness = np.zeros(pop_n, dtype=np.float32)
+            scorecards: Dict[int, Dict[str, Any]] = {}
+            for i in range(pop_n):
+                r = gen_results.get(i, {"mean_score": 0.0, "wins": 0, "losses": 0, "draws": 1})
+                fit_i, sc_i = compute_slot_scorecard_and_fitness(
+                    raw_result=r,
+                    elo=slot_elos[i],
+                    matchmaking=matchmaking,
+                    w_shape=w_shape,
+                    adv_delta_w=float(adv_deltas_map.get(i, 0.0)),
+                )
+                fitness[i] = float(fit_i)
+                scorecards[i] = sc_i
+
             ranked = list(np.argsort(fitness)[::-1])  # Best -> Worst
             champ_slot = int(ranked[0])
             champ_st = _gpu_ctrl("get_slot_state", {"slot_id": champ_slot})
+            diag_report = ew_monitor.evaluate_generation(
+                gen_idx=g,
+                scorecards=scorecards,
+                slot_genes=slot_genes,
+                champ_slot=champ_slot,
+                ranked=ranked,
+                champ_state_np=champ_st["state"],
+            )
+            next_slot_explore_overrides = dict(diag_report["slot_explore_overrides"])
+            next_priority_sparring_slot = int(diag_report["priority_sparring_slot"])
+
             league.add_champion(
                 f"gen{g}_slot{champ_slot}", g, slot_genes[champ_slot]["archetype"],
                 slot_elos[champ_slot], slot_genes[champ_slot], champ_st["state"]
@@ -3138,40 +3624,66 @@ def run_arena_pbt_coordinator(
                     "mean_score": float(gen_results.get(champ_slot, {}).get("mean_score", 0.0)),
                     "archetype": slot_genes[champ_slot]["archetype"],
                     "matchmaking": matchmaking,
+                    "diag_tags": list(diag_report["slot_tags"].get(champ_slot, ["HEALTHY_GROWTH"])),
                 }
                 champ_path = os.path.join(checkpoint_dir, "pbt_latest_champion.pt")
                 _gpu_ctrl("save_slot", {"slot_id": champ_slot, "path": champ_path, "meta": champ_meta})
-                if slot_elos[champ_slot] >= best_champ_elo:
+                if (slot_elos[champ_slot] >= best_champ_elo and diag_report["allow_best_ckpt_save"]) or (best_champ_elo < -1e8):
                     best_champ_elo = float(slot_elos[champ_slot])
                     best_path = os.path.join(checkpoint_dir, "pbt_best_champion.pt")
                     _gpu_ctrl("save_slot", {"slot_id": champ_slot, "path": best_path, "meta": champ_meta})
 
-            # QD-PBT Soft Exploit & Explore:
-            #   - Instead of 100% hard-wiping the bottom slot, retains 12%..22% of the loser's weights via
-            #     Linear Mode Connectivity (Model Soup) so stage-specific sub-skills survive!
-            #   - Crosses genes while keeping each slot anchored to its home tactical archetype niche!
+            # 4) QD-PBT Soft Exploit & Explore + Healthy-Snapshot Safe Rollback Guard:
+            #   - If early-warning monitor flags population-wide or unhealthy-champion collapse, safely rescue
+            #     target slot(s) from `healthy_weights_buffer[-1]` with bounded perturbation.
+            #   - Otherwise retain 12%..22% of the loser's weights via Model Soup + apply safe gene nudges.
+            rolled_back_slots: List[int] = []
             if g < int(generations) and pop_n >= 2 and (not stop_ev.is_set()) and (not abort_save_ev.is_set()):
-                loser_slot = int(ranked[-1])
-                if loser_slot != champ_slot:
-                    loser_st = _gpu_ctrl("get_slot_state", {"slot_id": loser_slot})
-                    r_loser = gen_results.get(loser_slot, {"mean_score": 0.0})
-                    l_competitive = (float(win_scores_gen[loser_slot]) >= 0.25) or (float(r_loser.get("mean_score", 0.0)) > -2.0)
-                    # Skip Gen-1 Model Soup when starting from independent random seeds (prevents cross-basin interpolation barrier!)
-                    if g == 1 and not resumed_from:
-                        loser_alpha = 0.0
-                    else:
-                        loser_alpha = 0.22 if l_competitive else 0.12
-                    merged_state = _blend_brain_state_dicts_np(champ_st["state"], loser_st.get("state"), loser_alpha=loser_alpha)
-                    mut_genes = _crossover_and_mutate_slot_genes(
-                        slot_id=loser_slot,
-                        champ_genes=slot_genes[champ_slot],
-                        loser_genes=slot_genes[loser_slot],
-                        rng=rng,
-                        scaffold_prior_scale=gen_scaf_scale,
-                    )
-                    slot_genes[loser_slot] = mut_genes
-                    slot_elos[loser_slot] = (1.0 - loser_alpha) * slot_elos[champ_slot] + loser_alpha * slot_elos[loser_slot]
-                    _gpu_ctrl("set_slot_state", {"slot_id": loser_slot, "state": merged_state, "genes": mut_genes})
+                rb_slots = list(diag_report.get("rollback_slots", []))
+                rb_snap = diag_report.get("rollback_snapshot")
+                if rb_slots and isinstance(rb_snap, dict) and rb_snap.get("state") is not None:
+                    for r_sid in rb_slots:
+                        rb_genes = _crossover_and_mutate_slot_genes(
+                            slot_id=r_sid,
+                            champ_genes=rb_snap["genes"],
+                            loser_genes=slot_genes[r_sid],
+                            rng=rng,
+                            scaffold_prior_scale=gen_scaf_scale,
+                            gene_nudges=diag_report["slot_gene_nudges"].get(r_sid),
+                        )
+                        slot_genes[r_sid] = rb_genes
+                        slot_elos[r_sid] = float(rb_snap.get("elo", slot_elos[r_sid]))
+                        _gpu_ctrl("set_slot_state", {"slot_id": r_sid, "state": rb_snap["state"], "genes": rb_genes})
+                        rolled_back_slots.append(int(r_sid))
+                else:
+                    loser_slot = int(ranked[-1])
+                    if loser_slot != champ_slot:
+                        loser_st = _gpu_ctrl("get_slot_state", {"slot_id": loser_slot})
+                        r_loser = gen_results.get(loser_slot, {"mean_score": 0.0})
+                        l_competitive = (float(win_scores_gen[loser_slot]) >= 0.25) or (float(r_loser.get("mean_score", 0.0)) > -2.0)
+                        # Skip Gen-1 Model Soup when starting from independent random seeds (prevents cross-basin interpolation barrier!)
+                        if g == 1 and not resumed_from:
+                            loser_alpha = 0.0
+                        else:
+                            loser_alpha = 0.22 if l_competitive else 0.12
+                        merged_state = _blend_brain_state_dicts_np(champ_st["state"], loser_st.get("state"), loser_alpha=loser_alpha)
+                        mut_genes = _crossover_and_mutate_slot_genes(
+                            slot_id=loser_slot,
+                            champ_genes=slot_genes[champ_slot],
+                            loser_genes=slot_genes[loser_slot],
+                            rng=rng,
+                            scaffold_prior_scale=gen_scaf_scale,
+                            gene_nudges=diag_report["slot_gene_nudges"].get(loser_slot),
+                        )
+                        slot_genes[loser_slot] = mut_genes
+                        slot_elos[loser_slot] = (1.0 - loser_alpha) * slot_elos[champ_slot] + loser_alpha * slot_elos[loser_slot]
+                        _gpu_ctrl("set_slot_state", {"slot_id": loser_slot, "state": merged_state, "genes": mut_genes})
+
+                # Apply gentle whitelisted prescriptions to non-replaced slots that triggered a specific warning tag
+                replaced_set = set(rolled_back_slots) if rolled_back_slots else {int(ranked[-1])}
+                for i in range(pop_n):
+                    if i not in replaced_set and diag_report["slot_gene_nudges"].get(i):
+                        slot_genes[i] = _apply_safe_gene_nudges(slot_genes[i], diag_report["slot_gene_nudges"][i])
 
             champ_sc_now = float(gen_results.get(champ_slot, {}).get("mean_score", 0.0))
             pop_mean_ent = float(np.mean([float(gen_results.get(i, {}).get("mean_entropy", 0.50)) for i in range(pop_n)]))
@@ -3192,7 +3704,7 @@ def run_arena_pbt_coordinator(
                 "champion_elo": round(slot_elos[champ_slot], 2),
                 "champion_score": round(champ_sc_now, 3),
                 "mean_sleep_loss": round(float(sleep_stat.get("mean_sleep_loss", 0.0)), 5),
-                "explore_boost": round(gen_explore_boost, 2),
+                "explore_boost": round(float(np.mean(slot_explore_boosts)), 2),
                 "mean_entropy": round(pop_mean_ent, 3),
                 "league_size": len(league.snapshots),
                 "slots": [
@@ -3208,6 +3720,24 @@ def run_arena_pbt_coordinator(
                     }
                     for i in range(pop_n)
                 ],
+                "diagnostics": {
+                    str(i): {
+                        **scorecards[i],
+                        "tags": list(diag_report["slot_tags"].get(i, ["HEALTHY_GROWTH"])),
+                        "prescriptions": list(diag_report["slot_prescriptions"].get(i, [])),
+                        "genes": {k: round(float(slot_genes[i].get(k, 0.0)), 4) for k, _, _ in PBT_GENE_BOUNDS},
+                    }
+                    for i in range(pop_n)
+                },
+                "monitor": {
+                    "healthy_buffer_len": int(diag_report["healthy_buffer_len"]),
+                    "healthy_buffer_gens": list(diag_report["healthy_buffer_gens"]),
+                    "rollback_slots": rolled_back_slots,
+                    "rollback_reason": str(diag_report.get("rollback_reason", "")) if rolled_back_slots else "",
+                    "priority_sparring_slot": int(next_priority_sparring_slot),
+                    "allow_best_ckpt_save": bool(diag_report["allow_best_ckpt_save"]),
+                    "trend_note": str(diag_report["trend_note"]),
+                },
             }
             history.append(gen_rec)
             if stop_ev.is_set() or abort_save_ev.is_set():
@@ -3235,12 +3765,23 @@ def run_arena_pbt_coordinator(
                 "saved_ckpt": bool(checkpoint_dir),
                 "slots": gen_rec["slots"],
             })
+            diag_parts = []
+            for i in range(pop_n):
+                sc_i = scorecards[i]
+                t_str = "+".join(diag_report["slot_tags"].get(i, ["OK"]))
+                diag_parts.append(
+                    f"S#{i}:{t_str}(Qsp={sc_i['q_active_spread']:.2f},Div={sc_i['intended_diversity_norm']:.2f},"
+                    f"dW={sc_i['adv_delta_w']:.3f},HP={sc_i['hack_penalty']:.1f})"
+                )
+            rb_note = f" ROLLBACK={rolled_back_slots}({diag_report['rollback_reason']})" if rolled_back_slots else ""
             print(
                 f"[Gen {g:02d}/{generations:02d}] Champ=Slot#{champ_slot}({gen_rec['champion_archetype']}) "
                 f"Score={gen_rec['champion_score']:+.2f} Elo={gen_rec['champion_elo']:.1f} "
-                f"SleepLoss={gen_rec['mean_sleep_loss']:.4f} League={gen_rec['league_size']}",
+                f"SleepLoss={gen_rec['mean_sleep_loss']:.4f} League={gen_rec['league_size']} "
+                f"Trend={diag_report['trend_note']} HBuf={diag_report['healthy_buffer_len']}{rb_note}",
                 flush=True,
             )
+            print(f"  [PBT-v2.5 Diag] {' | '.join(diag_parts)}", flush=True)
 
         if checkpoint_dir and history and (not stop_ev.is_set()) and (not abort_save_ev.is_set()):
             ts_str = time.strftime("%Y%m%d_%H%M%S")
@@ -3946,7 +4487,7 @@ def run_pbt_self_verification() -> bool:
       3. Strict `Barrier 1` (`torch` never imported in Coordinator or Arena Workers) & Zero Residual Files!
     """
     print("=" * 78)
-    print("  Arena PBT & Competitive Self-Play League v2.4.0 — Verification Suite")
+    print("  Arena PBT & Competitive Self-Play League v2.5.0 — Verification Suite")
     print("=" * 78)
 
     # 1. Verify Team-Perspective 180-degree Canonicalization Involution
@@ -3971,9 +4512,69 @@ def run_pbt_self_verification() -> bool:
     tp_w, gz_w = uncanonicalize_team_motor(tp0, gz0, -1)
     tp_back, _ = uncanonicalize_team_motor(tp_w, gz_w, -1)
     assert np.allclose(tp_back[:3], tp0[:3], atol=1e-5)
-    print("[PASS] 1/2: 180-Degree Team-Symmetry Canonicalization & Motor Involution Verified.")
+    print("[PASS] 1/3: 180-Degree Team-Symmetry Canonicalization & Motor Involution Verified.")
 
-    # 2. Run 2-Generation Competitive Self-Play PBT League inside TemporaryDirectory
+    # 2. Verify PBT v2.5 10-Gene Compatibility, 6-Axis Anti-Hack Scorecard, Early-Warning & Healthy Rollback
+    legacy_cfg = Brain3DConfig()
+    apply_checkpoint_genes_to_cfg(legacy_cfg, {"archetype": "ObjectiveStriker", "lr_scale": 1.15, "policy_temp": 0.30})
+    assert abs(legacy_cfg.d3qn_lr_mult - 1.80) < 1e-6
+    assert abs(legacy_cfg.q_fusion_wm_ratio - 0.45) < 1e-6
+    assert abs(legacy_cfg.commit_hold_scale - 1.00) < 1e-6
+    assert abs(legacy_cfg.circuit_gate_scale - 1.00) < 1e-6
+    ext_genes = extract_brain_genes_from_cfg(legacy_cfg)
+    for gk, _, _ in PBT_GENE_BOUNDS:
+        assert gk in ext_genes, f"Missing gene key {gk} in extract_brain_genes_from_cfg!"
+
+    healthy_raw = {
+        "wins": 2, "losses": 0, "draws": 0, "mean_score": 65.0, "mean_entropy": 0.52,
+        "diag": {
+            "cog_steps": 120, "q_active_spread": 0.72, "intended_diversity_norm": 0.64,
+            "intended_unique_cands": 5, "intended_top1_share": 0.38, "carrier_advance": 2.8,
+            "carrier_step_ratio": 0.18, "obj_prog_mean": 0.65, "stagnation_ratio": 0.08,
+            "wall_bumps_per_min": 2.0, "own_half_ratio": 0.25, "vis_mae": 0.09, "world_surprise": 0.22,
+        },
+    }
+    hacker_raw = {
+        "wins": 0, "losses": 2, "draws": 0, "mean_score": 45.0, "mean_entropy": 0.18,
+        "diag": {
+            "cog_steps": 120, "q_active_spread": 0.14, "intended_diversity_norm": 0.10,
+            "intended_unique_cands": 1, "intended_top1_share": 0.96, "carrier_advance": -0.2,
+            "carrier_step_ratio": 0.0, "obj_prog_mean": 0.15, "stagnation_ratio": 0.45,
+            "wall_bumps_per_min": 14.0, "own_half_ratio": 0.85, "vis_mae": 0.11, "world_surprise": 0.30,
+        },
+    }
+    fit_h, sc_h = compute_slot_scorecard_and_fitness(healthy_raw, 1240.0, "self_play", 0.8, adv_delta_w=0.045)
+    fit_x, sc_x = compute_slot_scorecard_and_fitness(hacker_raw, 1210.0, "self_play", 0.8, adv_delta_w=0.002)
+    assert fit_h > fit_x + 10.0, f"Healthy fitness {fit_h} did not clearly beat hacker fitness {fit_x}!"
+    assert sc_x["hack_penalty"] >= 2.0, f"Expected strong hack_penalty, got {sc_x['hack_penalty']}"
+
+    mon = PBTEarlyWarningMonitor(pop_size=2, healthy_buf_len=2)
+    genes_2 = [dict(PBT_ARCHETYPES[0]), dict(PBT_ARCHETYPES[1])]
+    dummy_state_h = {"models": {"d3qn": {"w": np.ones(4, dtype=np.float32)}}}
+    rep_g1 = mon.evaluate_generation(1, {0: sc_h, 1: sc_x}, genes_2, champ_slot=0, ranked=[0, 1], champ_state_np=dummy_state_h)
+    assert rep_g1["slot_tags"][0] == ["HEALTHY_GROWTH"]
+    assert rep_g1["healthy_buffer_len"] == 1
+    assert rep_g1["allow_best_ckpt_save"] is True
+    assert "ADV_STALL" in rep_g1["slot_tags"][1]
+    assert "ENTROPY_COLLAPSE" in rep_g1["slot_tags"][1]
+    assert "STAGNATION_WALL" in rep_g1["slot_tags"][1]
+    assert "REWARD_HACK_SUSPECT" in rep_g1["slot_tags"][1]
+    assert rep_g1["priority_sparring_slot"] == 1
+    assert rep_g1["slot_explore_overrides"][1] == 0.30
+
+    # Population-wide pathology on Gen 2 must trigger safe rollback from `healthy_weights_buffer[-1]`!
+    rep_g2 = mon.evaluate_generation(2, {0: sc_x, 1: sc_x}, genes_2, champ_slot=0, ranked=[0, 1], champ_state_np=dummy_state_h)
+    assert rep_g2["allow_best_ckpt_save"] is False
+    assert rep_g2["rollback_reason"] == "POP_WIDE_PATHOLOGY"
+    assert len(rep_g2["rollback_slots"]) >= 1
+    assert rep_g2["rollback_snapshot"] is not None and rep_g2["rollback_snapshot"]["gen"] == 1
+
+    # Recovery confirmation on Gen 3
+    rep_g3 = mon.evaluate_generation(3, {0: sc_h, 1: sc_h}, genes_2, champ_slot=0, ranked=[0, 1], champ_state_np=dummy_state_h)
+    assert 1 in rep_g3["recovered_slots"]
+    print("[PASS] 2/3: PBT v2.5 10-Gene Compat, 6-Axis Scorecard, Early-Warning & Healthy Rollback Verified.")
+
+    # 3. Run 2-Generation Competitive Self-Play PBT League inside TemporaryDirectory
     with tempfile.TemporaryDirectory() as tmp_ckpt:
         cfg = Brain3DConfig(
             task_profile="turf_objective",
@@ -3996,7 +4597,17 @@ def run_pbt_self_verification() -> bool:
         assert res["league_snapshots"] >= 2
         assert os.path.isfile(os.path.join(tmp_ckpt, "pbt_latest_champion.pt"))
         assert os.path.isfile(os.path.join(tmp_ckpt, "pbt_latest_champion.pt.meta.json"))
-    print(f"[PASS] 2/2: 1-GPU Self-Play PBT League Verified (Elos={res['final_elos']}, League={res['league_snapshots']}).")
+        sum_p = os.path.join(tmp_ckpt, "pbt_training_summary.json")
+        assert os.path.isfile(sum_p)
+        with open(sum_p, "r", encoding="utf-8") as fh:
+            sum_d = json.load(fh)
+        h_last = sum_d["history"][-1]
+        assert "diagnostics" in h_last and "monitor" in h_last
+        d0 = h_last["diagnostics"]["0"]
+        assert int(d0.get("cog_steps", 0)) > 0, f"Worker failed to record cognitive steps: {d0}"
+        assert "q_active_spread" in d0 and "intended_diversity_norm" in d0 and "adv_delta_w" in d0
+        assert len(d0.get("genes", {})) == len(PBT_GENE_BOUNDS)
+    print(f"[PASS] 3/3: 1-GPU Self-Play PBT v2.5 League Verified (Elos={res['final_elos']}, League={res['league_snapshots']}).")
     print("=" * 78)
     print("  ALL PBT & SELF-PLAY VERIFICATION CHECKS PASSED!")
     print("=" * 78)

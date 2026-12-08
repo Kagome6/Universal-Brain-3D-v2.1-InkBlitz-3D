@@ -1246,7 +1246,8 @@ def run_conscious_gwt_3d_process(
                 )
             if chosen_idx != last_chosen_idx:
                 last_chosen_idx = int(chosen_idx)
-                commit_hold_sec = 0.60 if carrying_now else 0.42
+                hold_sc = float(np.clip(getattr(cfg, "commit_hold_scale", 1.00), 0.65, 1.45))
+                commit_hold_sec = (0.60 if carrying_now else 0.42) * hold_sc
             else:
                 commit_hold_sec = max(0.0, commit_hold_sec - dt)
             explore_sched.record_choice(chosen_idx, ent_norm)

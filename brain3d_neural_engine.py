@@ -343,12 +343,13 @@ class WholeBrainNeuralEngineWrapper:
             else:
                 trunk_params.extend(list(m.parameters()))
         self.base_lr = 2.8e-4 * float(np.clip(cfg.lr_scale, 0.30, 2.50))
-        opt_groups = [{"params": trunk_params, "lr": self.base_lr, "lr_mult": 1.0, "weight_decay": 1e-4}]
+        d3qn_mult = float(np.clip(getattr(cfg, "d3qn_lr_mult", 1.80), 1.10, 2.60))
+        opt_groups = [{"name": "trunk", "params": trunk_params, "lr": self.base_lr, "lr_mult": 1.0, "weight_decay": 1e-4}]
         if d3qn_adv_params:
             # Protect TT-D3QN candidate-advantage head from vanishing under weight decay & multi-loss gradient dilution
-            opt_groups.append({"params": d3qn_adv_params, "lr": self.base_lr * 1.8, "lr_mult": 1.8, "weight_decay": 1e-5})
+            opt_groups.append({"name": "d3qn_adv", "params": d3qn_adv_params, "lr": self.base_lr * d3qn_mult, "lr_mult": d3qn_mult, "weight_decay": 1e-5})
         if protolang_params:
-            opt_groups.append({"params": protolang_params, "lr": self.base_lr * 2.5, "lr_mult": 2.5, "weight_decay": 1e-4})
+            opt_groups.append({"name": "protolang", "params": protolang_params, "lr": self.base_lr * 2.5, "lr_mult": 2.5, "weight_decay": 1e-4})
         self.optimizer = torch.optim.AdamW(opt_groups, lr=self.base_lr, weight_decay=1e-4)
         self.depth_optimizer = torch.optim.AdamW(self.models["depth_net"].parameters(), lr=6.0e-4, weight_decay=1e-5)
 
@@ -517,7 +518,8 @@ class WholeBrainNeuralEngineWrapper:
                 td_context=torch.cat([t_gwts, t_rssm_hs], dim=-1),
                 return_aux=True,
             )
-            z_eff = torch.tanh(z + s1_aux["delta_z"] + t_z_tds)
+            cg_scale = float(np.clip(getattr(self.cfg, "circuit_gate_scale", 1.00), 0.60, 1.40))
+            z_eff = torch.tanh(z + cg_scale * s1_aux["delta_z"] + t_z_tds)
             q_vals, spd_mod = self.models["d3qn"](
                 z_eff,
                 t_gwts,
@@ -693,7 +695,8 @@ class WholeBrainNeuralEngineWrapper:
             )
             # Closed-loop thalamocortical recurrence: `0.30 * prev_z_td` enters `z_perc(t)` BEFORE bottom-up GWT/RSSM,
             # while `0.70 * z_td(t)` completes `z_eff(t)` (`0.30 + 0.70 == 1.00` steady-state gain preservation!).
-            z_perc = torch.tanh(z + slot_aux["delta_z"] + 0.30 * t_prev_z_td)
+            cg_scale = float(np.clip(getattr(self.cfg, "circuit_gate_scale", 1.00), 0.60, 1.40))
+            z_perc = torch.tanh(z + cg_scale * slot_aux["delta_z"] + 0.30 * t_prev_z_td)
             haz_p = self.models["hazard_net"](z_perc, t_prop, t_comp)
             slot_ctx64 = self.models["topo_adapter"](slots, t_mec, t_hd, t_comp)
 
@@ -753,8 +756,8 @@ class WholeBrainNeuralEngineWrapper:
             delta_gwt, next_spot_16 = self.models["topo_adapter"].compute_topdown_spotlight(
                 gwt_base, slot_aux["feat16"], slots, s_coords
             )
-            gwt_w = gwt_base + delta_gwt
-            z_td = (0.08 + 0.24 * ignition).unsqueeze(-1) * self.models["gwt"].topdown_z(gwt_w)
+            gwt_w = gwt_base + cg_scale * delta_gwt
+            z_td = cg_scale * (0.08 + 0.24 * ignition).unsqueeze(-1) * self.models["gwt"].topdown_z(gwt_w)
 
             self_s, self_surp, self_err_vec, _ = self.models["self_model"](
                 gwt_w, t_prop, self._t(prev_self, torch.float32),
@@ -787,8 +790,8 @@ class WholeBrainNeuralEngineWrapper:
                     dg0, _ = self.models["topo_adapter"].compute_topdown_spotlight(
                         gwt_b0, slot_aux["feat16"], slots, s_coords
                     )
-                    gw0 = gwt_b0 + dg0
-                    ztd0 = (0.08 + 0.24 * ign0).unsqueeze(-1) * self.models["gwt"].topdown_z(gw0)
+                    gw0 = gwt_b0 + cg_scale * dg0
+                    ztd0 = cg_scale * (0.08 + 0.24 * ign0).unsqueeze(-1) * self.models["gwt"].topdown_z(gw0)
                     zeff0 = torch.tanh(z_perc + 0.70 * ztd0)
                     q_mut, _ = self.models["d3qn"](zeff0, gw0, h_next, t_mec, t_hd, t_prop, t_comp, t_cf)
                     pi_mut = F_nn.softmax(q_mut / tau_pol, dim=-1)
@@ -813,8 +816,8 @@ class WholeBrainNeuralEngineWrapper:
                         dga, _ = self.models["topo_adapter"].compute_topdown_spotlight(
                             gwt_ba, slot_aux["feat16"], slots, s_coords
                         )
-                        gwa = gwt_ba + dga
-                        ztda = (0.08 + 0.24 * igna).unsqueeze(-1) * self.models["gwt"].topdown_z(gwa)
+                        gwa = gwt_ba + cg_scale * dga
+                        ztda = cg_scale * (0.08 + 0.24 * igna).unsqueeze(-1) * self.models["gwt"].topdown_z(gwa)
                         zeffa = torch.tanh(z_perc + 0.70 * ztda)
                         q_no_ally, _ = self.models["d3qn"](zeffa, gwa, h_next, t_mec, t_hd, t_prop, t_comp, t_cf)
                         pi_no_ally = F_nn.softmax(q_no_ally / tau_pol, dim=-1)
@@ -886,10 +889,13 @@ class WholeBrainNeuralEngineWrapper:
                 broca_bias = np.zeros(NUM_CANDIDATES, dtype=np.float32)
                 if allow_broca and ("lang_cand_bias" in req):
                     broca_bias = np.asarray(req["lang_cand_bias"], dtype=np.float32).reshape(NUM_CANDIDATES) * float(self.cfg.broca_prior_gain)
+                wm_r = float(np.clip(getattr(self.cfg, "q_fusion_wm_ratio", 0.45), 0.25, 0.70))
+                q_w = float(np.clip(1.02 - 0.40 * wm_r, 0.70, 0.96))
+                adv_w = float(0.6667 * wm_r)
                 qf_i = (
-                    0.84 * q_np[i]
-                    + 0.45 * rew_np[i]
-                    + 0.30 * (adv_np[i] - 0.5)
+                    q_w * q_np[i]
+                    + wm_r * rew_np[i]
+                    + adv_w * (adv_np[i] - 0.5)
                     + 0.18 * proto_bias
                     + broca_bias
                 ).astype(np.float32)
@@ -1716,7 +1722,8 @@ class WholeBrainNeuralEngineWrapper:
             return_aux=True,
         )
         slot_attn = slot_aux["attn"]
-        z_perc = torch.tanh(z + slot_aux["delta_z"] + 0.30 * prev_z_td_t)
+        cg_scale = float(np.clip(getattr(self.cfg, "circuit_gate_scale", 1.00), 0.60, 1.40))
+        z_perc = torch.tanh(z + cg_scale * slot_aux["delta_z"] + 0.30 * prev_z_td_t)
         haz_pred = self.models["hazard_net"](z_perc, prop, comp)
         slot_ctx64 = self.models["topo_adapter"](slots, mec, hd, comp)
 
@@ -1775,8 +1782,8 @@ class WholeBrainNeuralEngineWrapper:
         delta_gwt, topdown_gain_16 = self.models["topo_adapter"].compute_topdown_spotlight(
             gwt_base, slot_aux["feat16"].detach(), slots.detach(), s_coords.detach()
         )
-        gwt_live = gwt_base + delta_gwt
-        z_td = (0.08 + 0.24 * ign_live).unsqueeze(-1) * self.models["gwt"].topdown_z(gwt_live)
+        gwt_live = gwt_base + cg_scale * delta_gwt
+        z_td = cg_scale * (0.08 + 0.24 * ign_live).unsqueeze(-1) * self.models["gwt"].topdown_z(gwt_live)
 
         self_cur, self_surp_live, self_err_live, self_pred = self.models["self_model"](
             gwt_live.detach(), prop, prev_self_t,
@@ -1866,7 +1873,7 @@ class WholeBrainNeuralEngineWrapper:
                 td_context=torch.cat([tail_gwt, tail_h], dim=-1),
                 return_aux=True,
             )
-            nz_perc_n = torch.tanh(nz_n + nslot_aux_n["delta_z"] + 0.30 * z_td)
+            nz_perc_n = torch.tanh(nz_n + cg_scale * nslot_aux_n["delta_z"] + 0.30 * z_td)
             nhaz_n = self.models["hazard_net"](nz_perc_n, nprop_n, ncomp_n)
             nslot_ctx64_n = self.models["topo_adapter"](nslots_n, nmec_n, nhd_n, ncomp_n)
             nh_next_n, npost_st_n, np_post_n, np_prior_n = self.models["rssm"].observe_step(
@@ -1889,8 +1896,8 @@ class WholeBrainNeuralEngineWrapper:
             ndelta_gwt, _ = self.models["topo_adapter"].compute_topdown_spotlight(
                 ngwt_base, nslot_aux_n["feat16"], nslots_n, ns_coords_n
             )
-            ngwt = ngwt_base + ndelta_gwt
-            nz_td = (0.08 + 0.24 * nign).unsqueeze(-1) * self.models["gwt"].topdown_z(ngwt)
+            ngwt = ngwt_base + cg_scale * ndelta_gwt
+            nz_td = cg_scale * (0.08 + 0.24 * nign).unsqueeze(-1) * self.models["gwt"].topdown_z(ngwt)
             nz_eff = torch.tanh(nz_perc_n + 0.70 * nz_td)
             nq_online, _ = self.models["d3qn"](nz_eff, ngwt, nh_next_n, nmec_n, nhd_n, nprop_n, ncomp_n, ncf_n)
             best_next = torch.argmax(nq_online, dim=-1, keepdim=True)
@@ -2603,11 +2610,33 @@ class WholeBrainNeuralEngineWrapper:
         self._agent_states.clear()
         self._clear_temporal_queues()
         if lr_scale is not None:
-            new_lr = 2.8e-4 * float(np.clip(lr_scale, 0.30, 2.50))
-            for pg in self.optimizer.param_groups:
-                pg["lr"] = new_lr * float(pg.get("lr_mult", 1.0))
+            self.cfg.lr_scale = float(np.clip(lr_scale, 0.30, 2.50))
+        self.sync_optimizer_lrs_from_cfg()
         self._snapshot_anchor_weights()
         self._set_core_models_mode(False)
+
+    def sync_optimizer_lrs_from_cfg(self, lr_scale: Optional[float] = None) -> None:
+        """Synchronize AdamW param-group LRs with live evolved `lr_scale` & `d3qn_lr_mult` genes."""
+        eff_scale = float(self.cfg.lr_scale) if lr_scale is None else float(lr_scale)
+        self.base_lr = 2.8e-4 * float(np.clip(eff_scale, 0.30, 2.50))
+        d3qn_mult = float(np.clip(getattr(self.cfg, "d3qn_lr_mult", 1.80), 1.10, 2.60))
+        for pg in self.optimizer.param_groups:
+            if pg.get("name") == "d3qn_adv":
+                pg["lr_mult"] = d3qn_mult
+            pg["lr"] = self.base_lr * float(pg.get("lr_mult", 1.0))
+
+    def get_d3qn_adv_flat_np(self) -> np.ndarray:
+        """Return a tiny pure-NumPy flat vector of `d3qn.adv_head` + `cand_enc` weights for zero-cost `adv_delta_w` tracking."""
+        if "d3qn" not in self.models:
+            return np.zeros(1, dtype=np.float32)
+        parts: List[np.ndarray] = []
+        with self.torch.no_grad():
+            for pn, p in self.models["d3qn"].named_parameters():
+                if ("adv_head" in pn) or ("cand_enc" in pn):
+                    parts.append(p.detach().float().cpu().numpy().ravel())
+        if not parts:
+            return np.zeros(1, dtype=np.float32)
+        return np.concatenate(parts, axis=0).astype(np.float32, copy=False)
 
     def save_checkpoint(self, path: str, extra_meta: Optional[Dict[str, Any]] = None) -> None:
         if not path:

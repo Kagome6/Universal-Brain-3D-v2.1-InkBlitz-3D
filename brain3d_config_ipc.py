@@ -356,6 +356,11 @@ class Brain3DConfig:
     broca_prior_gain: float = 1.0
     policy_temp: float = 0.34
     frac_memory_alpha: float = 0.52           # v2.3.2 Fractional calculus order alpha in [0.20, 0.88] (smaller = longer power-law tail)
+    # v2.5 Shape-Compatible Plasticity & Coupling Genes (100% checkpoint/Model-Soup compatible)
+    d3qn_lr_mult: float = 1.80                # TT-D3QN adv_head/cand_enc LR multiplier in [1.10, 2.60]
+    q_fusion_wm_ratio: float = 0.45           # RSSM world-model fusion weight in q_fused in [0.25, 0.70]
+    commit_hold_scale: float = 1.00           # Action commitment hysteresis duration scale in [0.65, 1.45]
+    circuit_gate_scale: float = 1.00          # Residual/top-down cortical gate gain scale in [0.60, 1.40]
 
     def __post_init__(self) -> None:
         # Automatically align world_min/world_max to Stage 3 (36x46m) when default 24x32m bounds were left unspecified
@@ -677,6 +682,10 @@ def extract_brain_genes_from_cfg(cfg: Brain3DConfig) -> Dict[str, Any]:
         "survival_veto_threshold": float(np.clip(getattr(cfg, "survival_veto_threshold", 0.42), 0.25, 0.62)),
         "scaffold_prior_scale": float(np.clip(getattr(cfg, "scaffold_prior_scale", 1.0), 0.0, 1.0)),
         "frac_memory_alpha": float(np.clip(getattr(cfg, "frac_memory_alpha", 0.52), 0.20, 0.88)),
+        "d3qn_lr_mult": float(np.clip(getattr(cfg, "d3qn_lr_mult", 1.80), 1.10, 2.60)),
+        "q_fusion_wm_ratio": float(np.clip(getattr(cfg, "q_fusion_wm_ratio", 0.45), 0.25, 0.70)),
+        "commit_hold_scale": float(np.clip(getattr(cfg, "commit_hold_scale", 1.00), 0.65, 1.45)),
+        "circuit_gate_scale": float(np.clip(getattr(cfg, "circuit_gate_scale", 1.00), 0.60, 1.40)),
     }
 
 
@@ -717,6 +726,14 @@ def apply_checkpoint_genes_to_cfg(cfg: Brain3DConfig, genes: Optional[Dict[str, 
         cfg.scaffold_prior_scale = float(np.clip(float(genes["scaffold_prior_scale"]), 0.0, 1.0))
     if "frac_memory_alpha" in genes:
         cfg.frac_memory_alpha = float(np.clip(float(genes["frac_memory_alpha"]), 0.20, 0.88))
+    if "d3qn_lr_mult" in genes:
+        cfg.d3qn_lr_mult = float(np.clip(float(genes["d3qn_lr_mult"]), 1.10, 2.60))
+    if "q_fusion_wm_ratio" in genes:
+        cfg.q_fusion_wm_ratio = float(np.clip(float(genes["q_fusion_wm_ratio"]), 0.25, 0.70))
+    if "commit_hold_scale" in genes:
+        cfg.commit_hold_scale = float(np.clip(float(genes["commit_hold_scale"]), 0.65, 1.45))
+    if "circuit_gate_scale" in genes:
+        cfg.circuit_gate_scale = float(np.clip(float(genes["circuit_gate_scale"]), 0.60, 1.40))
     return cfg
 
 
