@@ -699,7 +699,9 @@ namespace InkBlitz3D.Editor
                 Assert(Mathf.Abs(deltaClaimA - settings.enemyClaimObjectivePenalty) < 1e-3f,
                     $"Expected defender agA enemy-claim penalty {settings.enemyClaimObjectivePenalty:F2}, got {deltaClaimA:F3}");
 
-                // 19b. Have enemy carrier `agB` push deep toward Team A pedestal `(4.0, y, -7.0)` -> `agA` gets monotonic `-4.0 * deltaBest` penalty, zero on retreat!
+                // 19b. Have enemy carrier `agB` push deep toward Team A pedestal `(4.0, y, -7.0)` then retreat back to `(0, y, 0)`:
+                //      Push applies monotonic `-4.0 * deltaBest` + symmetric defense PBRS (`-defensePotentialScale * dPot`),
+                //      Retreat rewards defenders symmetrically (`+defensePotentialScale * dPot`), and total net == exact `-4.0 * bestB1`!
                 float rewABeforePush = agA.brainBridge.PendingStepReward;
                 float pushY = ArenaStageBuilder.SampleTerrainHeightLocal(4.0f, -7.0f, settings);
                 TeleportAgent(agB, root.transform.position + new Vector3(4.0f, pushY, -7.0f));
@@ -707,17 +709,19 @@ namespace InkBlitz3D.Editor
                 arena.SimulateStep(1f / 60f);
                 float bestB1 = arena.bestProgressTeamB;
                 float deltaPushPenA = agA.brainBridge.PendingStepReward - rewABeforePush;
-                float expectedPushPenA = -settings.enemyBestProgressPenaltyScale * bestB1;
-                Assert(bestB1 > 0.30f && Mathf.Abs(deltaPushPenA - expectedPushPenA) < 1e-3f,
-                    $"Expected monotonic enemy best-progress penalty {expectedPushPenA:F3} (bestB={bestB1:F3}), got {deltaPushPenA:F3}");
+                float expectedBestPenA = -settings.enemyBestProgressPenaltyScale * bestB1;
+                Assert(bestB1 > 0.30f && deltaPushPenA < expectedBestPenA - 0.05f,
+                    $"Expected enemy best-progress + symmetric defense PBRS penalty < {expectedBestPenA:F3} (bestB={bestB1:F3}), got {deltaPushPenA:F3}");
 
-                // Retreating back to center `(0, y, 0)` must NOT apply any extra progress penalty (anti-oscillation high-water mark!)
+                // Retreating back to center `(0, y, 0)` refunds ONLY the symmetric defense PBRS so push+retreat net == exact `-4.0 * bestB1` (zero oscillation farm!)
                 float rewABeforeRetreat = agA.brainBridge.PendingStepReward;
                 TeleportAgent(agB, root.transform.position + new Vector3(0f, ArenaStageBuilder.SampleTerrainHeightLocal(0f, 0f, settings), 0f));
                 agB.ApplyExternalCommand(agB.transform.position, 0.5f, UniversalBrainBridge3D.VERB_APPROACH_HOVER, Mathf.PI, 0f);
                 arena.SimulateStep(1f / 60f);
-                Assert(Mathf.Abs(agA.brainBridge.PendingStepReward - rewABeforeRetreat) < 1e-4f,
-                    "Expected zero extra progress penalty when enemy carrier retreats without advancing bestProgress!");
+                float deltaRetreatA = agA.brainBridge.PendingStepReward - rewABeforeRetreat;
+                float netPushRetreatA = deltaPushPenA + deltaRetreatA;
+                Assert(deltaRetreatA > 0.05f && Mathf.Abs(netPushRetreatA - expectedBestPenA) < 0.05f,
+                    $"Expected zero-sum telescoping defense PBRS: retreat={deltaRetreatA:F3} (>0), net={netPushRetreatA:F3} ~= {expectedBestPenA:F3}!");
 
                 // 19c. Enemy Touchdown KO on Team A's Defend Pedestal applies `knockoutLossPenalty` (`-32.0`) instead of `matchLossPenalty` (`-20.0`)!
                 float rewABeforeKoLoss = agA.brainBridge.PendingStepReward;
@@ -1460,9 +1464,115 @@ namespace InkBlitz3D.Editor
                 arena.ConfigureForSlot(99, 59155, 59156, null);
                 arena.wallFluidSystem.ResetAllFluid();
                 Assert(arena.wallFluidSystem.ActiveWetObstacleCount == 0, "Expected ResetAllFluid to clean all wet obstacles.");
-                Debug.Log($"[PASS] SelfTest 25/25: Interior-only Bingham wall fluid ({arena.wallFluidSystem.RegisteredObstacleCount} boxes), outer wall exclusion, and training bypass verified.");
+                Debug.Log($"[PASS] SelfTest 25/26: Interior-only Bingham wall fluid ({arena.wallFluidSystem.RegisteredObstacleCount} boxes), outer wall exclusion, and training bypass verified.");
 
-                Debug.Log("[InkBlitzMechanicsSelfTest] ALL 25 PHASE 2-5 MECHANICS CHECKS PASSED!");
+                // Check 26: v2.4.1 Rainmaker Anti-Hack Strategic Rewards
+                //   (a) Clutch Goal-Zone Defense Bonus + Power-Play Conversion Window
+                //   (b) Contextual Death Penalty (Own-Half Carrier `-4.5` vs High-Value Push `-1.8`)
+                //   (c) Tactical Low-HP Survival Recovery (only after real combat hit <= 35% -> regen >= 80%, blocked by cooldown)
+                //   (d) Strictly Capped Home-Turf Reclaim Bonus (`<= maxHomeTurfReclaimRewardPerMatch`)
+                arena.ResetSessionStats();
+                agA.ResetForNewMatch();
+                agB.ResetForNewMatch();
+                Physics.SyncTransforms();
+
+                // 26a. Clutch Defense Bonus: Team B carrier deep inside Team A danger zone (near Team A pedestal)
+                BlitzCoreObjective rm26 = arena.blitzCore;
+                rm26.ResetToCenter();
+                rm26.ApplyShieldDamage(agB, settings.blitzCoreShieldMaxHp + 20f, arena, immediatePop: true);
+                TeleportAgent(agB, rm26.transform.position);
+                agB.ApplyExternalCommand(rm26.transform.position, 0.5f, UniversalBrainBridge3D.VERB_APPROACH_HOVER, Mathf.PI, 0f);
+                arena.SimulateStep(1f / 60f);
+                Assert(agB.isCarryingObjective, "Expected agB carrying BlitzCore for Check 26a.");
+                Vector3 dangerNearA = root.transform.position + settings.teamAPedestalLocal + new Vector3(-2.0f, 0.1f, 2.2f);
+                TeleportAgent(agB, dangerNearA);
+                arena.SimulateStep(1f / 60f);
+                float rewABeforeClutch = agA.brainBridge.PendingStepReward;
+                arena.OnProjectileHitAgent(agA, agB, settings.maxHp + 20f, dangerNearA, isSplash: false);
+                float clutchDeltaA = agA.brainBridge.PendingStepReward - rewABeforeClutch;
+                Assert(clutchDeltaA >= settings.splatEnemyCarrierReward + settings.clutchDefenseBonus - 1e-3f,
+                    $"Expected clutch defense reward >= {settings.splatEnemyCarrierReward + settings.clutchDefenseBonus:F2}, got {clutchDeltaA:F2}");
+                Assert(arena.GetPowerPlayMultiplier(1) > 1.25f,
+                    $"Expected Power-Play multiplier active for Team A after rival splat, got {arena.GetPowerPlayMultiplier(1):F2}");
+
+                // 26b. Contextual Death Penalty: Own-Half Carrier Death (`-4.5`) vs High-Value Push Death (`-1.8`)
+                arena.ResetSessionStats();
+                agA.ResetForNewMatch();
+                agB.ResetForNewMatch();
+                rm26.ResetToCenter();
+                rm26.ApplyShieldDamage(agA, settings.blitzCoreShieldMaxHp + 20f, arena, immediatePop: true);
+                TeleportAgent(agA, rm26.transform.position);
+                agA.ApplyExternalCommand(rm26.transform.position, 0.5f, UniversalBrainBridge3D.VERB_APPROACH_HOVER, 0f, 0f);
+                arena.SimulateStep(1f / 60f);
+                Vector3 ownHalfA = root.transform.position + settings.teamASpawnLocal;
+                TeleportAgent(agA, ownHalfA);
+                arena.SimulateStep(1f / 60f);
+                float rewABeforeOwnHalfDeath = agA.brainBridge.PendingStepReward;
+                arena.OnProjectileHitAgent(agB, agA, settings.maxHp + 20f, ownHalfA, isSplash: false);
+                float ownHalfDeathDelta = agA.brainBridge.PendingStepReward - rewABeforeOwnHalfDeath;
+                Assert(Mathf.Abs(ownHalfDeathDelta - settings.carrierOwnHalfDeathPenalty) < 1e-3f,
+                    $"Expected own-half carrier death penalty {settings.carrierOwnHalfDeathPenalty:F2}, got {ownHalfDeathDelta:F2}");
+
+                // High-Value Push Death: Team A carrier pushes deep into Team B half (+deltaBest >= 0.06) then gets splatted -> `-1.8`
+                arena.ResetSessionStats();
+                agA.ResetForNewMatch();
+                agB.ResetForNewMatch();
+                rm26.ResetToCenter();
+                rm26.ApplyShieldDamage(agA, settings.blitzCoreShieldMaxHp + 20f, arena, immediatePop: true);
+                TeleportAgent(agA, rm26.transform.position);
+                agA.ApplyExternalCommand(rm26.transform.position, 0.5f, UniversalBrainBridge3D.VERB_APPROACH_HOVER, 0f, 0f);
+                arena.SimulateStep(1f / 60f);
+                Vector3 deepPushA = root.transform.position + settings.teamBPedestalLocal + new Vector3(2.2f, 0.1f, -3.5f);
+                TeleportAgent(agA, deepPushA);
+                arena.SimulateStep(1f / 60f);
+                float rewABeforePushDeath = agA.brainBridge.PendingStepReward;
+                arena.OnProjectileHitAgent(agB, agA, settings.maxHp + 20f, deepPushA, isSplash: false);
+                float pushDeathDelta = agA.brainBridge.PendingStepReward - rewABeforePushDeath;
+                Assert(Mathf.Abs(pushDeathDelta - settings.highValuePushDeathPenalty) < 1e-3f,
+                    $"Expected high-value push death penalty {settings.highValuePushDeathPenalty:F2}, got {pushDeathDelta:F2}");
+
+                // 26c. Tactical Low-HP Survival Recovery (combat hit to <= 35% HP -> heal >= 80% -> +0.65 once, cooldown blocks immediate repeat!)
+                arena.ResetSessionStats();
+                agA.ResetForNewMatch();
+                Vector3 safeInkA = root.transform.position + new Vector3(-6.0f, ArenaStageBuilder.SampleTerrainHeightLocal(-6.0f, -10.0f, settings), -10.0f);
+                arena.TurfPaint(safeInkA, 2.2f, 1);
+                TeleportAgent(agA, safeInkA);
+                agA.ApplyExternalCommand(safeInkA, 0.5f, UniversalBrainBridge3D.VERB_IDLE_OBSERVE, 0f, 0f);
+                agA.TakeDamage(settings.maxHp * 0.72f); // Drops HP to 28% (<= 35% critical!)
+                float rewABeforeSurvRec = agA.brainBridge.PendingStepReward;
+                for (int t = 0; t < 240; t++) // Wait past regen delay & recover >= 80% HP
+                    agA.StepAgent(1f / 60f);
+                float survRecDelta1 = agA.brainBridge.PendingStepReward - rewABeforeSurvRec;
+                Assert(Mathf.Abs(survRecDelta1 - settings.tacticalSurvivalRecoveryReward) < 1e-3f,
+                    $"Expected tactical low-HP survival recovery +{settings.tacticalSurvivalRecoveryReward:F2}, got {survRecDelta1:F2}");
+                // Immediate second critical-hit + recovery inside 12s cooldown must grant 0!
+                agA.TakeDamage(settings.maxHp * 0.72f);
+                float rewABeforeSurvRec2 = agA.brainBridge.PendingStepReward;
+                for (int t = 0; t < 240; t++)
+                    agA.StepAgent(1f / 60f);
+                float survRecDelta2 = agA.brainBridge.PendingStepReward - rewABeforeSurvRec2;
+                Assert(Mathf.Abs(survRecDelta2) < 1e-4f,
+                    $"Expected cooldown to block repeat survival recovery farming, got {survRecDelta2:F3}");
+
+                // 26d. Strictly Capped Home-Turf Reclaim Bonus (cannot exceed maxHomeTurfReclaimRewardPerMatch)
+                arena.ResetSessionStats();
+                agA.ResetForNewMatch();
+                Vector3 homeMid = root.transform.position + new Vector3(0f, 0.1f, -5.0f);
+                agA.ConsumeNewlyExploredCells();
+                float rewABeforeReclaim = agA.brainBridge.PendingStepReward;
+                for (int r = 0; r < 12; r++)
+                {
+                    arena.TurfPaint(homeMid, 3.0f, -1); // Enemy ink encroaches into Team A half
+                    arena.TurfPaint(homeMid, 3.0f, 1, agA); // Team A reclaims repeatedly
+                }
+                agA.ConsumeNewlyExploredCells();
+                float totalReclaimA = agA.brainBridge.PendingStepReward - rewABeforeReclaim;
+                Assert(totalReclaimA > 0.25f && totalReclaimA <= settings.maxHomeTurfReclaimRewardPerMatch + 1e-3f,
+                    $"Expected home-turf reclaim bounded in (0.25, {settings.maxHomeTurfReclaimRewardPerMatch:F2}], got {totalReclaimA:F3}");
+
+                Debug.Log($"[PASS] SelfTest 26/26: v2.4.1 Rainmaker Anti-Hack Rewards (Clutch=+{clutchDeltaA:F2}, OwnHalfDeath={ownHalfDeathDelta:F2}, PushDeath={pushDeathDelta:F2}, SurvRec=+{survRecDelta1:F2}/cd=0, ReclaimCap={totalReclaimA:F2}/{settings.maxHomeTurfReclaimRewardPerMatch:F2}) verified.");
+
+                Debug.Log("[InkBlitzMechanicsSelfTest] ALL 26 PHASE 2-5 MECHANICS CHECKS PASSED!");
                 return true;
             }
             catch (Exception ex)
